@@ -23,9 +23,9 @@ export function MonthNavigator() {
       <div className="min-w-0">
         <label htmlFor={inputId} className="block text-xs text-muted">対象月</label>
         {/* 標準の月入力が固有の最小幅を持つ端末でも、表示を矢印の領域へはみ出させない。 */}
-        <div className="h-11 overflow-hidden rounded-xl border border-border bg-surface focus-within:ring-2 focus-within:ring-accent">
+        <div className="relative h-11 overflow-hidden rounded-xl border border-border bg-surface focus-within:ring-2 focus-within:ring-accent">
           <input id={inputId} aria-label="対象月" type="month" value={month} disabled={busy}
-            className="month-nav-input block h-full w-full min-w-0 max-w-full appearance-none bg-transparent px-2 text-base font-semibold text-text outline-none sm:px-3"
+            className="month-nav-input inline-flex h-full w-full min-w-0 max-w-full appearance-none items-center justify-center bg-transparent p-0 text-center text-base font-semibold text-text outline-none"
             onChange={event => void change(event.target.value)} />
         </div>
       </div>
