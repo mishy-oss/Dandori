@@ -1,7 +1,6 @@
 import type { Issue } from '../../db/types'
 import type { IconName } from '../../app/Icon'
-
-const PALETTE = ['#ef9896', '#6f94af', '#96ba72', '#a66386', '#d6ad67', '#7bb5ad']
+import { taskColor } from '../../lib/taskColor'
 
 export function taskAppearance(issue: Issue): { color: string; icon: IconName } {
   const title = issue.title.toLowerCase()
@@ -12,8 +11,5 @@ export function taskAppearance(issue: Issue): { color: string; icon: IconName } 
   else if (/コード|実装|開発|修正|code|プログラム/.test(title)) icon = 'code'
   else if (/植物|水やり|garden/.test(title)) icon = 'leaf'
   else if (issue.type === 'epic') icon = 'flag'
-  let hash = 0
-  for (const character of issue.title) hash = (hash * 31 + character.charCodeAt(0)) >>> 0
-  const customColor = issue.color && !['#38bdf8', '#0ea5e9'].includes(issue.color.toLowerCase())
-  return { icon, color: customColor ? issue.color : PALETTE[hash % PALETTE.length] }
+  return { icon, color: taskColor(issue) }
 }

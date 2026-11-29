@@ -1,6 +1,8 @@
 import { cookie, digest, HttpError, randomToken, readCookie, readLimitedJson, trustedOrigin } from './accountSecurity'
 import { isSyncData, MAX_SYNC_BYTES, type SyncData } from '../src/features/account/syncModel'
+import { isValidDateStr } from '../src/lib/date'
 import type { AccountIdentity, GoogleTokens, AccountData, AccountSession } from './accountObjects'
+import { buildWidgetCalendar, jstTodayStr } from './widgetCalendar'
 
 const SESSION = 'dandori_session'
 const STATE = 'dandori_oauth'
@@ -23,7 +25,7 @@ async function session(request: Request, env: Env) {
 }
 export async function handleAccountRequest(request: Request, env: Env): Promise<Response | null> {
   const url = new URL(request.url)
-  if (!url.pathname.startsWith('/api/auth/') && !url.pathname.startsWith('/api/account/')) return null
+  if (!url.pathname.startsWith('/api/auth/') && !url.pathname.startsWith('/api/account/') && !url.pathname.startsWith('/api/widget/')) return null
   if (url.pathname === '/api/auth/config' && request.method === 'GET') return json({ enabled: configured(env) })
   if (!configured(env)) return json({ error: 'Google連携のサーバー設定が未完了です' }, 503)
   const origin = env.APP_ORIGIN!
@@ -31,6 +33,20 @@ export async function handleAccountRequest(request: Request, env: Env): Promise<
   if (!['GET','POST','PUT','DELETE'].includes(request.method)) return json({ error: 'Method not allowed' }, 405)
   if (request.method !== 'GET' && !trustedOrigin(request, origin)) return json({ error: '別サイトからの操作は受け付けません' }, 403)
   try {
+    if (url.pathname === '/api/widget/calendar' && request.method === 'GET') {
+      const auth = request.headers.get('Authorization')
+      const match = auth?.match(/^Bearer\s+([\w-]{43})$/)
+      if (!match) return json({ error: 'ウィジェットの合言葉が必要です' }, 401)
+      const record = await sessionFor(env, `widget:${await digest(match[1])}`).read()
+      if (record?.kind !== 'widget') return json({ error: 'ウィジェットの合言葉が無効です。設定画面で再発行してください' }, 401)
+      const dateParam = url.searchParams.get('date')
+      if (dateParam && !isValidDateStr(dateParam)) return json({ error: '日付の指定が正しくありません' }, 400)
+      const weekParam = url.searchParams.get('weekStartsOn')
+      if (weekParam !== null && weekParam !== '0' && weekParam !== '1') return json({ error: '週の開始曜日の指定が正しくありません' }, 400)
+      const doc = await accountFor(env, record.userId).getDocument()
+      const weekStartsOn = weekParam === null ? undefined : (Number(weekParam) as 0 | 1)
+      return json(buildWidgetCalendar(doc.data, dateParam ?? jstTodayStr(), weekStartsOn))
+    }
     if (url.pathname === '/api/auth/prepare' && request.method === 'POST') {
       const body = await readLimitedJson<{ calendar?: boolean }>(request, 1000)
       const user = await session(request, env)
@@ -117,6 +133,21 @@ export async function handleAccountRequest(request: Request, env: Env): Promise<
     }
     if (url.pathname === '/api/account/calendar' && request.method === 'DELETE') { await account.disconnectCalendar(); return json({ disconnected: true }) }
     if (url.pathname === '/api/account/calendar-sync' && request.method === 'POST') return json(await account.synchronizeCalendar())
+    if (url.pathname === '/api/account/widget-token' && request.method === 'GET') return json(await account.widgetTokenStatus())
+    if (url.pathname === '/api/account/widget-token' && request.method === 'POST') {
+      const widgetToken = randomToken()
+      const hash = await digest(widgetToken)
+      const createdAt = Date.now()
+      await sessionFor(env, `widget:${hash}`).save({ kind: 'widget', userId: user.id, createdAt })
+      const previousHash = await account.setWidgetTokenHash(hash, createdAt)
+      if (previousHash && previousHash !== hash) await sessionFor(env, `widget:${previousHash}`).clear()
+      return json({ token: widgetToken, createdAt })
+    }
+    if (url.pathname === '/api/account/widget-token' && request.method === 'DELETE') {
+      const previousHash = await account.clearWidgetTokenHash()
+      if (previousHash) await sessionFor(env, `widget:${previousHash}`).clear()
+      return json({ revoked: true })
+    }
     return json({ error: 'Not found' }, 404)
   } catch (error) {
     if (error instanceof HttpError) return json({ error: error.message }, error.status)

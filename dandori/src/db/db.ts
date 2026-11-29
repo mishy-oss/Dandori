@@ -2,7 +2,7 @@ import Dexie, { type EntityTable } from 'dexie'
 import { newId } from '../lib/id'
 import { activeDatabaseName } from '../features/account/accountIdentity'
 import type { PendingAccountRestore, SyncData } from '../features/account/syncModel'
-import type { Issue, Project, RecurrenceRule, Settings, Sprint, Workflow, MonthlySnapshot } from './types'
+import type { Issue, Memo, Project, RecurrenceRule, Settings, Sprint, Workflow, MonthlySnapshot } from './types'
 
 export class DandoriDB extends Dexie {
   projects!: EntityTable<Project, 'id'>
@@ -12,6 +12,7 @@ export class DandoriDB extends Dexie {
   sprints!: EntityTable<Sprint, 'id'>
   settings!: EntityTable<Settings, 'id'>
   monthlySnapshots!: EntityTable<MonthlySnapshot, 'id'>
+  memos!: EntityTable<Memo, 'id'>
   accountSync!: EntityTable<{ id: string; revision: number; baseline: SyncData; lastSyncedAt: number; pendingRestore?: PendingAccountRestore }, 'id'>
 
   constructor(name = 'dandori') {
@@ -84,6 +85,7 @@ export class DandoriDB extends Dexie {
       })
     })
     this.version(11).stores({ accountSync: 'id' })
+    this.version(12).stores({ memos: 'id, rank, updatedAt, deletedAt' })
   }
 }
 

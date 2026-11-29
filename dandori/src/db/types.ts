@@ -161,3 +161,14 @@ export interface Sprint {
   updatedAt: number
   deletedAt: number | null
 }
+
+/** ボードやバーンダウンの集計に含めない、軽いメモ（「できれば今日やりたい」など）。 */
+export interface Memo {
+  id: ID
+  title: string
+  done: boolean
+  rank: string
+  createdAt: number
+  updatedAt: number
+  deletedAt: number | null
+}
