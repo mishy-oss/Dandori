@@ -1,11 +1,12 @@
 import { format, parseISO } from 'date-fns'
 import { ja } from 'date-fns/locale/ja'
 import { useEffect, useMemo, useRef, useState } from 'react'
-import type { Issue } from '../../db/types'
+import type { Issue, Memo } from '../../db/types'
 import { addDaysStr, todayStr } from '../../lib/date'
 import { selectCurrentProject, useDataStore } from '../../store/data'
 import { issueMonth } from '../../lib/month'
 import { IssueEditor } from '../issue-editor/IssueEditor'
+import { MemoTray } from '../memo/MemoTray'
 import { TimelineGrid } from './TimelineGrid'
 import { UnplacedTray } from './UnplacedTray'
 import { WeekStrip } from './WeekStrip'
@@ -16,9 +17,17 @@ import { DateJumpButton } from '../../app/DateJumpButton'
 import { CarryoverDialog } from '../issue-editor/CarryoverDialog'
 import { currentWork } from '../../lib/carryover'
 
-type EditorState = { issue: Issue } | { create: { startMin: number | null } } | null
+type EditorState =
+  | { issue: Issue }
+  | { create: { startMin: number | null; title?: string; fromMemoId?: string } }
+  | null
 
-export function TimelineScreen() {
+interface TimelineScreenProps {
+  selectedDate?: string
+  onSelectDate?: (date: string) => void
+}
+
+export function TimelineScreen({ selectedDate, onSelectDate }: TimelineScreenProps = {}) {
   const project = useDataStore(selectCurrentProject)
   const workflow = useDataStore((s) => (project ? s.workflows[project.workflowId] : undefined))
   const selectMonth = useDataStore((state) => state.selectMonth)
@@ -27,10 +36,13 @@ export function TimelineScreen() {
   const ready = useDataStore((s) => s.ready)
   const scheduleIssue = useDataStore((s) => s.scheduleIssue)
   const toggleIssueDone = useDataStore((s) => s.toggleIssueDone)
+  const deleteMemo = useDataStore((s) => s.deleteMemo)
 
   const now = useNow()
   const today = todayStr(now)
-  const [selected, setSelected] = useState(() => todayStr())
+  const [localSelected, setLocalSelected] = useState(() => todayStr())
+  const selected = selectedDate ?? localSelected
+  const setSelected = onSelectDate ?? setLocalSelected
   const [todayJump, setTodayJump] = useState(0)
   const [editor, setEditor] = useState<EditorState>(null)
   const [carrying, setCarrying] = useState<Issue | null>(null)
@@ -161,6 +173,9 @@ export function TimelineScreen() {
         <span className="self-center text-xs text-muted">終日</span>
         {issues.filter(issue => issue.date === selected && issue.calendarAllDay).map(issue => <button key={issue.id} data-no-drag onClick={() => setEditor({ issue })} className="min-h-11 rounded-lg border border-border px-3 text-sm">{issue.title}</button>)}
       </section>}
+      <MemoTray
+        onPromoteToIssue={(memo: Memo) => setEditor({ create: { startMin: null, title: memo.title, fromMemoId: memo.id } })}
+      />
       <UnplacedTray
         issues={unplaced}
         drag={drag}
@@ -201,9 +216,10 @@ export function TimelineScreen() {
 
       {editor && (
         <IssueEditor
-          key={'issue' in editor ? editor.issue.id : `new-${editor.create.startMin}`}
+          key={'issue' in editor ? editor.issue.id : `new-${editor.create.startMin}-${editor.create.fromMemoId ?? ''}`}
           issue={'issue' in editor ? editor.issue : null}
           defaultPlanningMonth={selected.slice(0, 7)}
+          initialTitle={'create' in editor ? editor.create.title : undefined}
           initialSchedule={
             'create' in editor
               ? {
@@ -213,6 +229,11 @@ export function TimelineScreen() {
                       ? null
                       : clampMove(editor.create.startMin, settings.defaultDuration, range),
                 }
+              : undefined
+          }
+          onSaved={
+            'create' in editor && editor.create.fromMemoId
+              ? () => deleteMemo(editor.create.fromMemoId!)
               : undefined
           }
           onClose={() => setEditor(null)}

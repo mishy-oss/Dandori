@@ -7,6 +7,7 @@ import { GoogleAccountSection } from '../account/GoogleAccountSection'
 import { useThemeStore, type ThemeSetting } from '../../store/theme'
 import { TimelineSettingsSection } from './TimelineSettingsSection'
 import { PushNotificationsSettings } from '../notifications/PushNotificationsSettings'
+import { WidgetSettingsSection } from './WidgetSettingsSection'
 
 const OPTIONS: { value: ThemeSetting; label: string }[] = [
   { value: 'system', label: 'システム' },
@@ -28,6 +29,7 @@ export function SettingsScreen() {
       </button>
     }>
       <GoogleAccountSection />
+      <WidgetSettingsSection />
       <TimelineSettingsSection />
       <PushNotificationsSettings />
       <BackupSettingsSection />

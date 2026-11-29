@@ -1,4 +1,4 @@
-import type { Issue, MonthlySnapshot, Project, RecurrenceRule, Settings, Sprint, Workflow } from '../../db/types'
+import type { Issue, Memo, MonthlySnapshot, Project, RecurrenceRule, Settings, Sprint, Workflow } from '../../db/types'
 import { DEFAULT_SETTINGS, ISSUE_TYPES, PRIORITIES } from '../../db/types'
 import { scheduleError } from '../../lib/schedule'
 
@@ -10,6 +10,7 @@ export interface SyncData {
   sprints: Sprint[]
   settings: Settings[]
   monthlySnapshots: MonthlySnapshot[]
+  memos: Memo[]
 }
 export interface SyncDocument { revision: number; data: SyncData }
 export interface PendingAccountRestore {
@@ -20,9 +21,14 @@ export interface PendingAccountRestore {
   theme: 'system' | 'light' | 'dark'
   retryStarted?: boolean
 }
-export const SYNC_TABLES = ['projects', 'workflows', 'issues', 'recurrenceRules', 'sprints', 'settings', 'monthlySnapshots'] as const
+export const SYNC_TABLES = ['projects', 'workflows', 'issues', 'recurrenceRules', 'sprints', 'settings', 'monthlySnapshots', 'memos'] as const
 export type ConflictChoice = 'local' | 'remote'
 export const MAX_SYNC_BYTES = 1_000_000
+
+/** メモ追加前に保存されたクラウドデータやローカル基準データを現行形式へ揃える。 */
+export function normalizeSyncData(data: Omit<SyncData, 'memos'> & { memos?: Memo[] }): SyncData {
+  return data.memos ? data as SyncData : { ...data, memos: [] }
+}
 
 export function sameValue(a: unknown, b: unknown): boolean {
   return JSON.stringify(a, (_, value: unknown) => value && typeof value === 'object' && !Array.isArray(value)
@@ -40,12 +46,15 @@ export function initialSyncData(timestamp = Date.now()): SyncData {
       { id: 'account-routine', name: 'Recurring', category: 'routine' },
       { id: 'account-done', name: 'Done', category: 'done' },
     ], createdAt: timestamp, updatedAt: timestamp, deletedAt: null }],
-    issues: [], recurrenceRules: [], sprints: [], settings: [{ ...DEFAULT_SETTINGS }], monthlySnapshots: [],
+    issues: [], recurrenceRules: [], sprints: [], settings: [{ ...DEFAULT_SETTINGS }], monthlySnapshots: [], memos: [],
   }
 }
 
 // 端末の時計では競合を決めず、前回同期時点から双方で変わった行だけを競合として扱う。
-export function mergeSyncData(base: SyncData, local: SyncData, remote: SyncData, choice?: ConflictChoice) {
+export function mergeSyncData(rawBase: SyncData, rawLocal: SyncData, rawRemote: SyncData, choice?: ConflictChoice) {
+  const base = normalizeSyncData(rawBase)
+  const local = normalizeSyncData(rawLocal)
+  const remote = normalizeSyncData(rawRemote)
   const data = structuredClone(remote)
   const conflicts: string[] = []
 
@@ -81,7 +90,7 @@ export function mergeSyncData(base: SyncData, local: SyncData, remote: SyncData,
       if (sameValue(row, old.get(row.id))) continue
       const current = cloud.get(row.id)
       if (!sameValue(current, old.get(row.id)) && !sameValue(current, row) && table !== 'monthlySnapshots') {
-        conflicts.push(table === 'issues' ? (row as Issue).title : `${table}: ${row.id}`)
+        conflicts.push(table === 'issues' ? (row as Issue).title : table === 'memos' ? (row as Memo).title : `${table}: ${row.id}`)
         if (!choice || choice === 'remote') continue
       }
       cloud.set(row.id, structuredClone(row))
@@ -133,8 +142,9 @@ function mergeStatusReferences(data: SyncData, local: SyncData, remote: SyncData
   return conflicts
 }
 
-export function importGuestData(guest: SyncData, account: SyncData): SyncData {
-  const result = structuredClone(account)
+export function importGuestData(rawGuest: SyncData, rawAccount: SyncData): SyncData {
+  const guest = normalizeSyncData(rawGuest)
+  const result = structuredClone(normalizeSyncData(rawAccount))
   const project = result.projects[0]
   const statuses = result.workflows[0].statuses
   const existing = new Set(result.issues.map(issue => issue.id))
@@ -151,6 +161,8 @@ export function importGuestData(guest: SyncData, account: SyncData): SyncData {
   result.sprints.push(...guest.sprints.filter(sprint => !sprints.has(sprint.id)).map(sprint => ({ ...sprint, projectId: project.id })))
   const history = new Set(result.monthlySnapshots.map(snapshot => snapshot.date))
   result.monthlySnapshots.push(...guest.monthlySnapshots.filter(snapshot => !history.has(snapshot.date)).map(snapshot => ({ ...snapshot, id: `${project.id}:${snapshot.date}`, projectId: project.id })))
+  const memoIds = new Set(result.memos.map(memo => memo.id))
+  result.memos.push(...guest.memos.filter(memo => !memoIds.has(memo.id)))
   return result
 }
 
@@ -204,6 +216,7 @@ export function isSyncData(value: unknown): value is SyncData {
     })) return false
     if (!data.sprints.every(row => row.projectId === project.id && date(row.startDate) && date(row.endDate) && Array.isArray(row.snapshots))) return false
     if (!data.monthlySnapshots.every(row => row.projectId === project.id && date(row.date) && finite(row.totalCount) && finite(row.remainingCount))) return false
+    if (!data.memos.every(row => text(row.title, 500) && typeof row.done === 'boolean' && text(row.rank, 200) && finite(row.createdAt) && finite(row.updatedAt) && nullableNumber(row.deletedAt))) return false
     const settings = data.settings[0]
     return settings.id === 'main' && finite(settings.dayStartHour) && finite(settings.dayEndHour) && settings.dayStartHour < settings.dayEndHour && settings.dayEndHour <= 24 && finite(settings.defaultDuration) && settings.defaultDuration > 0 && settings.defaultDuration <= 1440 && [0,1].includes(settings.weekStartsOn) && nullableNumber(settings.lastBackupAt)
   } catch { return false }

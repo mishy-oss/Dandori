@@ -14,6 +14,8 @@ async function setup() {
   records.set(await digest(token), { kind: 'session', user: { id: 'alice', name: 'Alice', email: 'alice@example.com' }, expiresAt: Date.now() + 60_000 })
   const getDocument = vi.fn(async () => ({ revision: 0, data: initialSyncData(1) }))
   const saveTokens = vi.fn()
+  let widgetHash: string | null = null
+  let widgetCreatedAt: number | null = null
   const env = { VAPID_PUBLIC_KEY: '', VAPID_PRIVATE_KEY: '', VAPID_SUBJECT: '', PUSH_DEVICES: {} as Env['PUSH_DEVICES'], APP_ORIGIN: 'https://app.test', GOOGLE_CLIENT_ID: 'client', GOOGLE_CLIENT_SECRET: 'secret', GOOGLE_TOKEN_ENCRYPTION_KEY: randomToken(), GOOGLE_ALLOWED_EMAILS: 'alice@example.com',
     ACCOUNT_SESSIONS: namespace((id: string) => ({
       read: async () => records.get(id) ?? null,
@@ -23,7 +25,15 @@ async function setup() {
       completePair: async (user: { id: string; email: string; name: string }) => { const old = records.get(id); if (old?.kind === 'pairing') records.set(id, { ...old, user }) },
       claimPair: async () => { const old = records.get(id); if (old?.kind !== 'pairing' || !old.user) return null; records.delete(id); return old.user },
     })),
-    ACCOUNT_DATA: namespace(() => ({ getDocument, saveTokens, calendarStatus: async () => null, replaceDocument: async () => null })),
+    ACCOUNT_DATA: namespace(() => ({
+      getDocument,
+      saveTokens,
+      calendarStatus: async () => null,
+      replaceDocument: async () => null,
+      widgetTokenStatus: async () => ({ active: widgetHash !== null, createdAt: widgetCreatedAt }),
+      setWidgetTokenHash: async (hash: string, createdAt: number) => { const prev = widgetHash; widgetHash = hash; widgetCreatedAt = createdAt; return prev },
+      clearWidgetTokenHash: async () => { const prev = widgetHash; widgetHash = null; widgetCreatedAt = null; return prev },
+    })),
   } satisfies Env
   const request = (path: string, method = 'GET', body?: unknown, extra: Record<string,string> = {}) => new Request(`https://app.test${path}`, { method, headers: { Cookie: `dandori_session=${token}`, Origin: 'https://app.test', 'X-Dandori-Account': 'alice', ...(body === undefined ? {} : { 'Content-Type': 'application/json' }), ...extra }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) })
   return { env, request, records, token, getDocument, saveTokens }
@@ -117,4 +127,41 @@ it('returns 400 for malformed JSON and 413 for oversized sync payloads', async (
     body: JSON.stringify({ padding: 'x'.repeat(1_000_050) }),
   }), env)
   expect(oversized!.status).toBe(413)
+})
+
+it('issues, rotates, authenticates, and revokes read-only Scriptable widget tokens', async () => {
+  const { env, request } = await setup()
+  expect((await handleAccountRequest(new Request('https://app.test/api/widget/calendar'), env))!.status).toBe(401)
+
+  const issued = await handleAccountRequest(request('/api/account/widget-token', 'POST'), env)
+  expect(issued!.status).toBe(200)
+  const first = await issued!.json() as { token: string; createdAt: number }
+
+  const calendar = await handleAccountRequest(
+    new Request('https://app.test/api/widget/calendar?date=2026-11-29&weekStartsOn=0', {
+      headers: { Authorization: `Bearer ${first.token}` },
+    }),
+    env,
+  )
+  expect(calendar!.status).toBe(200)
+  const body = await calendar!.json() as { today: string; days: unknown[] }
+  expect(body.today).toBe('2026-11-29')
+  expect(body.days).toHaveLength(28)
+
+  // 再発行すると古いトークンは即座に無効になる。
+  const reissued = await handleAccountRequest(request('/api/account/widget-token', 'POST'), env)
+  const second = await reissued!.json() as { token: string }
+  const oldAttempt = await handleAccountRequest(
+    new Request('https://app.test/api/widget/calendar', { headers: { Authorization: `Bearer ${first.token}` } }),
+    env,
+  )
+  expect(oldAttempt!.status).toBe(401)
+
+  const revoked = await handleAccountRequest(request('/api/account/widget-token', 'DELETE'), env)
+  expect(revoked!.status).toBe(200)
+  const afterRevoke = await handleAccountRequest(
+    new Request('https://app.test/api/widget/calendar', { headers: { Authorization: `Bearer ${second.token}` } }),
+    env,
+  )
+  expect(afterRevoke!.status).toBe(401)
 })

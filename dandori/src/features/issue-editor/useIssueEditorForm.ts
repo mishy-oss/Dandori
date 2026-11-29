@@ -15,11 +15,13 @@ export interface IssueEditorProps {
   issue: Issue | null
   defaultStatusId?: string
   defaultPlanningMonth?: string
+  initialTitle?: string
   initialSchedule?: { date: string | null; startMin: number | null }
+  onSaved?: () => Promise<void> | void
   onClose: () => void
 }
 
-export function useIssueEditorForm({ issue: initialIssue, defaultStatusId, defaultPlanningMonth = currentMonth(), initialSchedule, onClose }: IssueEditorProps) {
+export function useIssueEditorForm({ issue: initialIssue, defaultStatusId, defaultPlanningMonth = currentMonth(), initialTitle, initialSchedule, onSaved, onClose }: IssueEditorProps) {
   const issue = useDataStore(state => initialIssue ? state.issues.find(item => item.id === initialIssue.id) ?? initialIssue : null)
   const project = useDataStore(selectCurrentProject)
   const workflow = useDataStore((s) => (project ? s.workflows[project.workflowId] : undefined))
@@ -39,7 +41,7 @@ export function useIssueEditorForm({ issue: initialIssue, defaultStatusId, defau
   )
   const position = issue ? column.findIndex((i) => i.id === issue.id) : -1
 
-  const [title, setTitle] = useState(issue?.title ?? '')
+  const [title, setTitle] = useState(issue?.title ?? initialTitle ?? '')
   const [description, setDescription] = useState(issue?.description ?? '')
   const [labels, setLabels] = useState<string[]>(issue?.labels ?? [])
   const [labelDraft, setLabelDraft] = useState('')
@@ -190,6 +192,7 @@ export function useIssueEditorForm({ issue: initialIssue, defaultStatusId, defau
             },
           }),
         })
+        await onSaved?.()
         return
       }
       await updateIssue(issue.id, {
@@ -203,6 +206,7 @@ export function useIssueEditorForm({ issue: initialIssue, defaultStatusId, defau
             }
           : null,
       }, issue.recurrenceId ? editScope : undefined)
+      await onSaved?.()
     })
   }
 

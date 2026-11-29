@@ -1,12 +1,13 @@
 import { create } from 'zustand'
 import * as issueRepo from '../db/issueRepo'
+import * as memoRepo from '../db/memoRepo'
 import * as projectRepo from '../db/projectRepo'
 import * as settingsRepo from '../db/settingsRepo'
 import { carryoverIssue, type CarryoverInput } from '../db/carryoverRepo'
 import { editRecurringIssue, type RecurringEditScope } from '../db/recurringEditRepo'
 import { prepareMonthlyProject, listMonthlySnapshots } from '../db/monthlyRepo'
 import { currentMonth, isValidMonth } from '../lib/month'
-import type { MonthlySnapshot } from '../db/types'
+import type { Memo, MonthlySnapshot } from '../db/types'
 import { DEFAULT_SETTINGS, type Issue, type Project, type RecurrenceRule, type Settings, type Workflow } from '../db/types'
 
 export interface ScheduleChange {
@@ -22,6 +23,7 @@ interface DataState {
   workflows: Record<string, Workflow>
   currentProjectId: string | null
   issues: Issue[]
+  memos: Memo[]
   recurrenceRules: RecurrenceRule[]
   selectedMonth: string
   monthlySnapshots: MonthlySnapshot[]
@@ -43,6 +45,10 @@ interface DataState {
   ) => Promise<void>
   deleteIssue: (id: string) => Promise<void>
   carryoverIssue: (id: string, input: CarryoverInput) => Promise<Issue>
+  createMemo: (title: string) => Promise<Memo>
+  toggleMemoDone: (id: string) => Promise<void>
+  deleteMemo: (id: string) => Promise<void>
+  clearDoneMemos: () => Promise<void>
 
 }
 
@@ -57,6 +63,7 @@ export const useDataStore = create<DataState>((set, get) => {
       if (w) workflows[w.id] = w
     }
     const issues = current ? await issueRepo.listIssues(current.id) : []
+    const memos = await memoRepo.listMemos()
     const recurrenceRules = current ? await issueRepo.listRecurrenceRules(current.id) : []
     const monthlySnapshots = current ? await listMonthlySnapshots(current.id) : []
     const settings = await settingsRepo.getSettings()
@@ -67,6 +74,7 @@ export const useDataStore = create<DataState>((set, get) => {
       workflows,
       currentProjectId: current?.id ?? null,
       issues,
+      memos,
       recurrenceRules,
       monthlySnapshots,
     })
@@ -85,6 +93,7 @@ export const useDataStore = create<DataState>((set, get) => {
     workflows: {},
     currentProjectId: null,
     issues: [],
+    memos: [],
     recurrenceRules: [],
     selectedMonth: currentMonth(),
     monthlySnapshots: [],
@@ -173,6 +182,23 @@ export const useDataStore = create<DataState>((set, get) => {
       const result = await carryoverIssue(id, input)
       await reload()
       return result
+    },
+    createMemo: async (title) => {
+      const memo = await memoRepo.createMemo(title)
+      await reload()
+      return memo
+    },
+    toggleMemoDone: async (id) => {
+      await memoRepo.toggleMemoDone(id)
+      await reload()
+    },
+    deleteMemo: async (id) => {
+      await memoRepo.deleteMemo(id)
+      await reload()
+    },
+    clearDoneMemos: async () => {
+      await memoRepo.clearDoneMemos()
+      await reload()
     },
 
   }

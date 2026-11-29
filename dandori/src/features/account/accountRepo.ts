@@ -1,15 +1,16 @@
 import { inTransaction } from '../../db/transaction'
 import { db, DandoriDB } from '../../db/db'
-import { initialSyncData, mergeSyncData, sameValue, SYNC_TABLES, type PendingAccountRestore, type SyncData, type SyncDocument } from './syncModel'
+import { initialSyncData, mergeSyncData, normalizeSyncData, sameValue, SYNC_TABLES, type PendingAccountRestore, type SyncData, type SyncDocument } from './syncModel'
 
 export const RESTORE_PENDING_MESSAGE = 'バックアップの復元が途中です。設定の「バックアップ」から復元を再開してください。'
 const LOCAL_DATA_CHANGED = '端末のデータが更新されました。必要なJSONを保存し、最新の状態でやり直してください。'
 
 export function readAccountSyncSnapshot() {
-  return inTransaction(db, 'r', db.tables, async () => ({
-    metadata: await db.accountSync.get('main'),
-    data: await readSyncData(),
-  }))
+  return inTransaction(db, 'r', db.tables, async () => {
+    const raw = await db.accountSync.get('main')
+    const metadata = raw ? { ...raw, baseline: normalizeSyncData(raw.baseline) } : undefined
+    return { metadata, data: await readSyncData() }
+  })
 }
 
 export async function beginAccountRestore(pendingRestore: PendingAccountRestore, expected: SyncData) {
@@ -61,13 +62,15 @@ export async function readSyncData(database: DandoriDB = db): Promise<SyncData> 
   return inTransaction(database, 'r', database.tables, async () => ({
     projects: await database.projects.toArray(), workflows: await database.workflows.toArray(), issues: await database.issues.toArray(),
     recurrenceRules: await database.recurrenceRules.toArray(), sprints: await database.sprints.toArray(), settings: await database.settings.toArray(), monthlySnapshots: await database.monthlySnapshots.toArray(),
+    memos: await database.memos.toArray(),
   }))
 }
 async function putData(data: SyncData, database = db): Promise<void> {
+  const normalized = normalizeSyncData(data)
   for (const name of SYNC_TABLES) {
     const table = database.table(name)
     await table.clear()
-    if (data[name].length) await table.bulkPut(data[name])
+    if (normalized[name].length) await table.bulkPut(normalized[name])
   }
 }
 export async function initializeAccountDatabase(): Promise<void> {
