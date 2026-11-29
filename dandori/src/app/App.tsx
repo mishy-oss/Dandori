@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
 import { BoardScreen } from '../features/board/BoardScreen'
+import { CalendarScreen } from '../features/calendar/CalendarScreen'
 import { SettingsScreen } from '../features/settings/SettingsScreen'
 import { useDataStore } from '../store/data'
 import { TimelineScreen } from '../features/timeline/TimelineScreen'
+import { todayStr } from '../lib/date'
 import { PwaToast } from './PwaToast'
 import { useThemeEffect } from './useThemeEffect'
 import { useMonthlyPlanningEffect } from './useMonthlyPlanningEffect'
@@ -12,9 +14,10 @@ import { useAccountSync } from '../features/account/useAccountSync'
 import { buildPushSchedules, readPushDeviceToken, syncPushSchedules, PUSH_SETTINGS_CHANGED_EVENT } from '../features/notifications/pushClient'
 
 const TABS = [
-  { id: 'today', label: '予定', icon: 'timeline', Screen: TimelineScreen },
-  { id: 'board', label: 'ボード', icon: 'board', Screen: BoardScreen },
-  { id: 'settings', label: '設定', icon: 'settings', Screen: SettingsScreen },
+  { id: 'today', label: '予定', icon: 'timeline' },
+  { id: 'calendar', label: 'カレンダー', icon: 'calendar' },
+  { id: 'board', label: 'ボード', icon: 'board' },
+  { id: 'settings', label: '設定', icon: 'settings' },
 ] as const
 
 type TabId = (typeof TABS)[number]['id']
@@ -69,7 +72,12 @@ export function App() {
     }
   }, [ready, issues, workflows, projects])
   const [tab, setTab] = useState<TabId>(() => new URLSearchParams(location.search).has('google') ? 'settings' : 'today')
-  const Active = TABS.find((t) => t.id === tab)!.Screen
+  const [selectedDate, setSelectedDate] = useState(() => todayStr())
+
+  function openDateInTimeline(date: string) {
+    setSelectedDate(date)
+    setTab('today')
+  }
 
   return (
     <div
@@ -79,19 +87,22 @@ export function App() {
       <main className={`min-h-0 flex-1 overflow-y-auto ${tab === 'today' ? '' : 'pb-24'}`}>
         {startupError && <p role="alert" className="p-3 text-sm text-red-500">{startupError}</p>}
         {accountError && tab !== 'settings' && <button className="w-full p-2 text-left text-xs text-red-500" onClick={() => setTab('settings')}>Google連携を確認してください：{accountError}</button>}
-        <Active />
+        {tab === 'today' && <TimelineScreen selectedDate={selectedDate} onSelectDate={setSelectedDate} />}
+        {tab === 'calendar' && <CalendarScreen selectedDate={selectedDate} onSelectDate={setSelectedDate} onOpenTimeline={openDateInTimeline} />}
+        {tab === 'board' && <BoardScreen />}
+        {tab === 'settings' && <SettingsScreen />}
       </main>
 
       <nav
         aria-label="メイン"
-        className="app-nav grid grid-cols-3 px-1"
+        className="app-nav grid grid-cols-4 px-1"
       >
         {TABS.map((t) => (
           <button
             key={t.id}
             aria-current={tab === t.id ? 'page' : undefined}
             onClick={() => setTab(t.id)}
-            className={`flex min-h-14 flex-col items-center justify-center gap-1 rounded-full text-xs ${
+            className={`flex min-h-14 flex-col items-center justify-center gap-1 whitespace-nowrap rounded-full text-xs ${
               tab === t.id ? 'font-semibold text-accent' : 'text-text'
             }`}
           >

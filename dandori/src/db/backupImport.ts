@@ -38,6 +38,11 @@ export function isBackupData(value: unknown): value is SyncData {
     if (!data.recurrenceRules.every(rule => finite(rule.createdAt) && finite(rule.updatedAt) && (rule.endDate === null || rule.endDate >= rule.startDate) && (!rule.weekdays || new Set(rule.weekdays).size === rule.weekdays.length))) return false
     if (!data.sprints.every(sprint => datedRow(sprint) && text(sprint.name) && ['planned', 'active', 'closed'].includes(sprint.state) && sprint.endDate >= sprint.startDate && Array.isArray(sprint.snapshots) && sprint.snapshots.length <= 10_000 && sprint.snapshots.every(snapshot => isValidDateStr(snapshot.date) && finite(snapshot.remainingMin) && finite(snapshot.remainingCount) && (snapshot.totalMin === undefined || finite(snapshot.totalMin)) && (snapshot.totalCount === undefined || finite(snapshot.totalCount))))) return false
     if (!data.monthlySnapshots.every(snapshot => isValidMonth(snapshot.month) && snapshot.date.startsWith(snapshot.month) && Number.isInteger(snapshot.totalCount) && Number.isInteger(snapshot.remainingCount) && snapshot.remainingCount <= snapshot.totalCount)) return false
+    for (const memo of data.memos) {
+      if (!datedRow(memo) || !text(memo.title, 500) || typeof memo.done !== 'boolean') return false
+      if (typeof memo.rank !== 'string' || !/^[A-Za-z][0-9A-Za-z]{1,199}$/.test(memo.rank)) return false
+      rankAfter(memo.rank)
+    }
     // 同期用の検証器はアカウント固定IDを前提とするため、各プロジェクトを検証用の形に写す。
     for (const project of data.projects) {
       const workflow = workflows.get(project.workflowId)!
@@ -48,6 +53,7 @@ export function isBackupData(value: unknown): value is SyncData {
         recurrenceRules: data.recurrenceRules.filter(row => row.projectId === project.id).map(row => ({ ...row, projectId: 'account-project' })),
         sprints: data.sprints.filter(row => row.projectId === project.id).map(row => ({ ...row, projectId: 'account-project' })),
         monthlySnapshots: data.monthlySnapshots.filter(row => row.projectId === project.id).map(row => ({ ...row, projectId: 'account-project' })),
+        memos: data.memos,
       }
       if (!isSyncData(mapped)) return false
       const numbers = new Set(mapped.issues.map(issue => issue.number))
@@ -78,6 +84,10 @@ export function parseBackup(source: string): BackupFile {
   const file = value as BackupFile | null
   if (!file || file.format !== 'dandori-backup' || file.formatVersion !== 1) throw new Error('対応していないバックアップ形式です。DandoriのバックアップJSONを選んでください。')
   if (!Number.isInteger(file.databaseVersion) || file.databaseVersion < 1 || file.databaseVersion > db.verno) throw new Error('このバックアップのデータバージョンには対応していません。アプリを更新してください。')
+  // メモ機能追加前のバックアップJSONもそのまま復元できるよう、未定義の memos だけ空配列で補う。
+  if (file.data && typeof file.data === 'object' && !('memos' in file.data)) {
+    (file.data as SyncData).memos = []
+  }
   if (!['light', 'dark', 'system'].includes(file.theme) || typeof file.exportedAt !== 'string' || !Number.isFinite(Date.parse(file.exportedAt)) || !isBackupData(file.data)) throw new Error('バックアップの内容が不正です。日付・設定・親子関係などを確認できなかったため、復元しませんでした。')
   return file
 }

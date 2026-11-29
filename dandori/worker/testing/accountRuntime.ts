@@ -56,6 +56,11 @@ export default {
     const origin = env.APP_ORIGIN!
     const authenticated = await handleAccountRequest(new Request(`${origin}/api/account/sync`, { headers: { Cookie: `dandori_session=${token}`, 'X-Dandori-Account': user.id } }), env)
     const crossAccount = await handleAccountRequest(new Request(`${origin}/api/account/sync`, { headers: { Cookie: `dandori_session=${token}`, 'X-Dandori-Account': 'bob' } }), env)
+    const issuedWidget = await handleAccountRequest(new Request(`${origin}/api/account/widget-token`, { method: 'POST', headers: { Cookie: `dandori_session=${token}`, Origin: origin, 'X-Dandori-Account': user.id } }), env)
+    const widgetPayload = issuedWidget?.status === 200 ? await issuedWidget.json() as { token: string } : null
+    const widgetRead = widgetPayload ? await handleAccountRequest(new Request(`${origin}/api/widget/calendar?date=2026-11-29&weekStartsOn=0`, { headers: { Authorization: `Bearer ${widgetPayload.token}` } }), env) : null
+    const widgetRevoke = await handleAccountRequest(new Request(`${origin}/api/account/widget-token`, { method: 'DELETE', headers: { Cookie: `dandori_session=${token}`, Origin: origin, 'X-Dandori-Account': user.id } }), env)
+    const widgetAfterRevoke = widgetPayload ? await handleAccountRequest(new Request(`${origin}/api/widget/calendar?date=2026-11-29`, { headers: { Authorization: `Bearer ${widgetPayload.token}` } }), env) : null
     return Response.json({
       casOneWinner: writes.filter(Boolean).length === 1,
       durableStateRetained: retained.revision === 1 && retained.data.settings[0].defaultDuration === 45 && calendarArchive,
@@ -65,6 +70,7 @@ export default {
       pairingSingleUse: pending === null && wrong === null && claimed?.id === user.id && replay === null,
       authenticatedRoute: authenticated?.status === 200,
       crossAccountBlocked: crossAccount?.status === 403,
+      widgetTokenLifecycle: issuedWidget?.status === 200 && widgetRead?.status === 200 && widgetRevoke?.status === 200 && widgetAfterRevoke?.status === 401,
     })
   },
 }

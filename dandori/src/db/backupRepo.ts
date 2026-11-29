@@ -6,7 +6,7 @@ import type { ThemeSetting } from '../store/theme'
 /* 読み取り中の更新で親子関係などが食い違わないよう、全テーブルを同じトランザクションで取得する。 */
 export async function createBackup(theme: ThemeSetting) {
   return inTransaction(db, 'r', db.tables, async () => {
-    const [projects, workflows, issues, recurrenceRules, sprints, savedSettings, monthlySnapshots] = await Promise.all([
+    const [projects, workflows, issues, recurrenceRules, sprints, savedSettings, monthlySnapshots, memos] = await Promise.all([
       db.projects.toArray(),
       db.workflows.toArray(),
       db.issues.toArray(),
@@ -14,6 +14,7 @@ export async function createBackup(theme: ThemeSetting) {
       db.sprints.toArray(),
       db.settings.toArray(),
       db.monthlySnapshots.toArray(),
+      db.memos.toArray(),
     ])
     return {
       format: 'dandori-backup' as const,
@@ -29,6 +30,7 @@ export async function createBackup(theme: ThemeSetting) {
         sprints,
         settings: savedSettings.length > 0 ? savedSettings : [{ ...DEFAULT_SETTINGS }],
         monthlySnapshots,
+        memos,
       },
     }
   })

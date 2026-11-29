@@ -1,27 +1,37 @@
 import { DurableObject } from 'cloudflare:workers'
-import { initialSyncData, isSyncData, MAX_SYNC_BYTES, type SyncData, type SyncDocument } from '../src/features/account/syncModel'
+import { initialSyncData, isSyncData, MAX_SYNC_BYTES, normalizeSyncData, type SyncData, type SyncDocument } from '../src/features/account/syncModel'
 import { GoogleApiError, synchronizeCalendar, type CalendarState } from './calendarSync'
 import { seal, unseal } from './accountSecurity'
 
 export interface AccountIdentity { id: string; email: string; name: string }
 export interface GoogleTokens { access_token: string; refresh_token?: string; expires_in: number; scope?: string }
 interface SavedTokens { accessToken: string; refreshToken: string; expiresAt: number; scope: string }
-export type AuthRecord = { kind: 'pending'; verifier: string; calendar: boolean; userId?: string; pairId?: string; expiresAt: number } | { kind: 'session'; user: AccountIdentity; expiresAt: number } | { kind: 'pairing'; calendar: boolean; userId?: string; user?: AccountIdentity; expiresAt: number }
+export type AuthRecord =
+  | { kind: 'pending'; verifier: string; calendar: boolean; userId?: string; pairId?: string; expiresAt: number }
+  | { kind: 'session'; user: AccountIdentity; expiresAt: number }
+  | { kind: 'pairing'; calendar: boolean; userId?: string; user?: AccountIdentity; expiresAt: number }
+  | { kind: 'widget'; userId: string; createdAt: number }
+
+function isRecordActive(record: AuthRecord | undefined): record is AuthRecord {
+  if (!record) return false
+  return !('expiresAt' in record) || record.expiresAt > Date.now()
+}
 
 export class AccountSession extends DurableObject<Env> {
   async save(record: AuthRecord): Promise<void> {
     await this.ctx.storage.put('record', record)
-    await this.ctx.storage.setAlarm(record.expiresAt)
+    if ('expiresAt' in record) await this.ctx.storage.setAlarm(record.expiresAt)
+    else await this.ctx.storage.deleteAlarm()
   }
   async read(): Promise<AuthRecord | null> {
     const record = await this.ctx.storage.get<AuthRecord>('record')
-    return record && record.expiresAt > Date.now() ? record : null
+    return isRecordActive(record) ? record : null
   }
   async take(): Promise<AuthRecord | null> {
     return this.ctx.storage.transaction(async transaction => {
       const record = await transaction.get<AuthRecord>('record')
       await transaction.delete('record')
-      return record && record.expiresAt > Date.now() ? record : null
+      return isRecordActive(record) ? record : null
     })
   }
   async clear(): Promise<void> { await this.ctx.storage.deleteAll() }
@@ -64,7 +74,10 @@ export class AccountData extends DurableObject<Env> {
     await previous
     try { return await operation() } finally { release() }
   }
-  async getDocument(): Promise<SyncDocument> { return this.read<SyncDocument>('document')! }
+  async getDocument(): Promise<SyncDocument> {
+    const doc = this.read<SyncDocument>('document')!
+    return { revision: doc.revision, data: normalizeSyncData(doc.data) }
+  }
   async replaceDocument(revision: number, data: SyncData): Promise<SyncDocument | null> {
     return this.serialize(() => {
       const current = this.read<SyncDocument>('document')!
@@ -140,7 +153,7 @@ export class AccountData extends DurableObject<Env> {
       const current = this.read<SyncDocument>('document')!
       const calendar = this.read<CalendarState>('calendar')
       if (!calendar) throw new Error('同期するカレンダーを選択してください')
-      const result = await synchronizeCalendar(current.data, calendar, (path, init) => this.google(path, init))
+      const result = await synchronizeCalendar(normalizeSyncData(current.data), calendar, (path, init) => this.google(path, init))
       if (!isSyncData(result.data) || new TextEncoder().encode(JSON.stringify(result.data)).length > MAX_SYNC_BYTES) throw new Error('同期後のデータが上限を超えています')
       this.ctx.storage.transactionSync(() => {
         this.write('document', { revision: current.revision + 1, data: result.data })
@@ -163,6 +176,24 @@ export class AccountData extends DurableObject<Env> {
         if (calendar) this.write(`calendar-history:${calendar.id}`, calendar)
         this.ctx.storage.sql.exec('DELETE FROM account_state WHERE key IN (?, ?)', 'tokens', 'calendar')
       })
+    })
+  }
+  async widgetTokenStatus(): Promise<{ active: boolean; createdAt: number | null }> {
+    const current = this.read<{ hash: string; createdAt: number }>('widget_token')
+    return current ? { active: true, createdAt: current.createdAt } : { active: false, createdAt: null }
+  }
+  async setWidgetTokenHash(hash: string, createdAt: number): Promise<string | null> {
+    return this.serialize(() => {
+      const previous = this.read<{ hash: string; createdAt: number }>('widget_token')?.hash ?? null
+      this.write('widget_token', { hash, createdAt })
+      return previous
+    })
+  }
+  async clearWidgetTokenHash(): Promise<string | null> {
+    return this.serialize(() => {
+      const previous = this.read<{ hash: string; createdAt: number }>('widget_token')?.hash ?? null
+      this.ctx.storage.sql.exec('DELETE FROM account_state WHERE key = ?', 'widget_token')
+      return previous
     })
   }
 }
