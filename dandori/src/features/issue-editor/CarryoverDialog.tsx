@@ -5,6 +5,7 @@ import { useDataStore } from '../../store/data'
 import { formatMin, parseTime } from '../timeline/timelineLogic'
 import { createScheduleInput, scheduleInputError, updateScheduleInput } from './scheduleInput'
 import { DateField } from '../../app/DateField'
+import { TimeField } from '../../app/TimeField'
 
 const FIELD = 'min-h-11 w-full min-w-0 rounded-lg border border-border bg-surface-2 px-3 text-base'
 
@@ -40,8 +41,8 @@ export function CarryoverDialog({ issue, targetDate, onClose, onCreated }: {
       <fieldset disabled={busy} className="flex flex-col gap-3">
         <div className="flex flex-col gap-1 text-sm">持ち越し先の日付<DateField label="持ち越し先の日付" required min={addDaysStr(issue.date!, 1)} className={FIELD} value={date} onChange={setDate} /></div>
         {issue.calendarAllDay ? <p className="text-sm">終日予定として引き継ぎます。</p> : <div className="grid grid-cols-2 gap-2">
-          <label className="flex min-w-0 flex-col gap-1 text-sm">開始時刻<input type="time" step={60} className={FIELD} value={schedule.startTime} onChange={event => setSchedule(current => updateScheduleInput(current, 'startTime', event.target.value))} /></label>
-          <label className="flex min-w-0 flex-col gap-1 text-sm">終了時刻<input type="time" step={60} className={FIELD} value={schedule.endTime === '24:00' ? '00:00' : schedule.endTime} onChange={event => setSchedule(current => updateScheduleInput(current, 'endTime', event.target.value === '00:00' ? '24:00' : event.target.value))} /></label>
+          <label className="flex min-w-0 flex-col gap-1 text-sm">開始時刻<TimeField value={schedule.startTime} onChange={event => setSchedule(current => updateScheduleInput(current, 'startTime', event.target.value))} /></label>
+          <label className="flex min-w-0 flex-col gap-1 text-sm">終了時刻<TimeField value={schedule.endTime === '24:00' ? '00:00' : schedule.endTime} onChange={event => setSchedule(current => updateScheduleInput(current, 'endTime', event.target.value === '00:00' ? '24:00' : event.target.value))} /></label>
           <label className="col-span-2 flex flex-col gap-1 text-sm">所要(分)<input required type="number" min={5} max={1440} step={1} className={FIELD} value={schedule.duration} onChange={event => setSchedule(current => updateScheduleInput(current, 'duration', event.target.value))} /></label>
           <p className="col-span-2 text-xs text-muted">時刻を空にすると未配置で引き継ぎます。終了の00:00は当日の24:00です。</p>
         </div>}

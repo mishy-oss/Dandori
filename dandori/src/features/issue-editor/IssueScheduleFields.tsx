@@ -1,5 +1,6 @@
 import { useId } from 'react'
 import { DateField } from '../../app/DateField'
+import { TimeField } from '../../app/TimeField'
 import { updateScheduleInput } from './scheduleInput'
 import type { IssueEditorForm } from './useIssueEditorForm'
 import { FIELD_CLASS as FIELD } from '../../app/fields'
@@ -26,7 +27,7 @@ export function IssueScheduleFields({
 }: Props) {
   const scheduleHelpId = useId()
   return <>
-    <fieldset className="flex flex-col gap-2 rounded-lg border border-border p-3">
+    <fieldset className="flex min-w-0 flex-col gap-2 rounded-lg border border-border p-3">
       <legend className="px-1 text-sm font-semibold text-muted">スケジュール（タイムライン）</legend>
       <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={calendarAllDay} onChange={event => { setCalendarAllDay(event.target.checked); if (!event.target.checked && duration === '1440') setDuration('30') }} />終日予定</label>
       {issue?.calendarReadOnly && <p className="text-xs text-muted">招待者のいるGoogleの予定です。ここでの変更はアプリ内だけに保存されます。</p>}
@@ -35,24 +36,18 @@ export function IssueScheduleFields({
           日付
           <DateField label="日付" className={FIELD} value={date} onChange={(value) => { setDate(value); if (value) setPlanningMonth(value.slice(0, 7)) }} />
         </div>
-        <label className="flex flex-col gap-1 text-sm text-muted">
+        <label className="flex min-w-0 flex-col gap-1 text-sm text-muted">
           開始時刻
-          <input
-            type="time"
+          <TimeField
             disabled={calendarAllDay}
-            step={60}
-            className={`${FIELD} min-w-0`}
             value={startTime}
             onChange={(e) => setStartTime(e.target.value)}
           />
         </label>
         <label className="flex min-w-0 flex-col gap-1 text-sm text-muted">
           終了時刻
-          <input
-            type="time"
+          <TimeField
             disabled={calendarAllDay}
-            step={60}
-            className={`${FIELD} min-w-0`}
             aria-describedby={scheduleHelpId}
             value={calendarAllDay ? '' : endTime === '24:00' ? '00:00' : endTime}
             onChange={(event) => {
@@ -62,7 +57,7 @@ export function IssueScheduleFields({
             }}
           />
         </label>
-        <label className="flex flex-col gap-1 text-sm text-muted">
+        <label className="flex min-w-0 flex-col gap-1 text-sm text-muted">
           所要(分)
           <input
             type="number"
