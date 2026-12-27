@@ -2,6 +2,13 @@ import { DurableObject } from 'cloudflare:workers'
 import { initialSyncData, isSyncData, MAX_SYNC_BYTES, normalizeSyncData, type SyncData, type SyncDocument } from '../src/features/account/syncModel'
 import { GoogleApiError, synchronizeCalendar, type CalendarState } from './calendarSync'
 import { seal, unseal } from './accountSecurity'
+import {
+  latestSyncUpdatedAt,
+  MAX_EXTERNAL_TOKENS,
+  type ExternalApiScope,
+  type ExternalApiTokenRecord,
+  type ExternalApiTokenSummary,
+} from './externalApi'
 
 export interface AccountIdentity { id: string; email: string; name: string }
 export interface GoogleTokens { access_token: string; refresh_token?: string; expires_in: number; scope?: string }
@@ -11,6 +18,7 @@ export type AuthRecord =
   | { kind: 'session'; user: AccountIdentity; expiresAt: number }
   | { kind: 'pairing'; calendar: boolean; userId?: string; user?: AccountIdentity; expiresAt: number }
   | { kind: 'widget'; userId: string; createdAt: number }
+  | { kind: 'external_api'; tokenId: string; userId: string; scopes: ExternalApiScope[]; createdAt: number }
 
 function isRecordActive(record: AuthRecord | undefined): record is AuthRecord {
   if (!record) return false
@@ -78,13 +86,22 @@ export class AccountData extends DurableObject<Env> {
     const doc = this.read<SyncDocument>('document')!
     return { revision: doc.revision, data: normalizeSyncData(doc.data) }
   }
+  async getDocumentWithMeta(): Promise<{ revision: number; data: SyncData; updatedAt: number | null }> {
+    const doc = this.read<SyncDocument>('document')!
+    const data = normalizeSyncData(doc.data)
+    const updatedAt = this.read<number>('document_updated_at') ?? latestSyncUpdatedAt(data)
+    return { revision: doc.revision, data, updatedAt }
+  }
   async replaceDocument(revision: number, data: SyncData): Promise<SyncDocument | null> {
     return this.serialize(() => {
       const current = this.read<SyncDocument>('document')!
       if (current.revision !== revision) return null
       if (!isSyncData(data) || new TextEncoder().encode(JSON.stringify(data)).length > MAX_SYNC_BYTES) throw new Error('同期データが不正、または上限を超えています')
       const next = { revision: revision + 1, data }
-      this.write('document', next)
+      this.ctx.storage.transactionSync(() => {
+        this.write('document', next)
+        this.write('document_updated_at', Date.now())
+      })
       return next
     })
   }
@@ -157,6 +174,7 @@ export class AccountData extends DurableObject<Env> {
       if (!isSyncData(result.data) || new TextEncoder().encode(JSON.stringify(result.data)).length > MAX_SYNC_BYTES) throw new Error('同期後のデータが上限を超えています')
       this.ctx.storage.transactionSync(() => {
         this.write('document', { revision: current.revision + 1, data: result.data })
+        this.write('document_updated_at', Date.now())
         this.write('calendar', result.calendar)
       })
       return { imported: result.imported, exported: result.exported, skipped: result.skipped, more: result.more }
@@ -194,6 +212,29 @@ export class AccountData extends DurableObject<Env> {
       const previous = this.read<{ hash: string; createdAt: number }>('widget_token')?.hash ?? null
       this.ctx.storage.sql.exec('DELETE FROM account_state WHERE key = ?', 'widget_token')
       return previous
+    })
+  }
+  async listExternalTokens(): Promise<ExternalApiTokenSummary[]> {
+    const tokens = this.read<ExternalApiTokenRecord[]>('external_api_tokens') ?? []
+    return tokens.map(({ id, name, scopes, createdAt }) => ({ id, name, scopes, createdAt }))
+  }
+  async addExternalToken(record: ExternalApiTokenRecord): Promise<{ ok: true } | { ok: false; error: string }> {
+    return this.serialize(() => {
+      const tokens = this.read<ExternalApiTokenRecord[]>('external_api_tokens') ?? []
+      if (tokens.length >= MAX_EXTERNAL_TOKENS) {
+        return { ok: false, error: `外部連携トークンは最大${MAX_EXTERNAL_TOKENS}件まで発行できます。不要なトークンを失効してから再試行してください` }
+      }
+      this.write('external_api_tokens', [record, ...tokens])
+      return { ok: true }
+    })
+  }
+  async revokeExternalToken(id: string): Promise<string | null> {
+    return this.serialize(() => {
+      const tokens = this.read<ExternalApiTokenRecord[]>('external_api_tokens') ?? []
+      const target = tokens.find((token) => token.id === id)
+      if (!target) return null
+      this.write('external_api_tokens', tokens.filter((token) => token.id !== id))
+      return target.hash
     })
   }
 }

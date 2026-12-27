@@ -2,7 +2,9 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { handleAccountRequest } from './accountRoutes'
 import { digest, randomToken } from './accountSecurity'
 import { initialSyncData } from '../src/features/account/syncModel'
+import { fixtureIssue } from '../src/features/account/syncFixtures'
 import type { AuthRecord } from './accountObjects'
+import type { ExternalApiTokenRecord } from './externalApi'
 
 afterEach(() => vi.unstubAllGlobals())
 function namespace(byName: (id: string) => object): DurableObjectNamespace {
@@ -13,9 +15,23 @@ async function setup() {
   const token = randomToken()
   records.set(await digest(token), { kind: 'session', user: { id: 'alice', name: 'Alice', email: 'alice@example.com' }, expiresAt: Date.now() + 60_000 })
   const getDocument = vi.fn(async () => ({ revision: 0, data: initialSyncData(1) }))
+  const getDocumentWithMeta = vi.fn(async () => {
+    const data = initialSyncData(1)
+    data.issues.push(fixtureIssue({
+      id: 'task-today',
+      number: 1,
+      title: '朝の準備',
+      date: '2026-12-28',
+      startMin: 8 * 60,
+      durationMin: 30,
+      updatedAt: 2000,
+    }))
+    return { revision: 3, data, updatedAt: 2000 }
+  })
   const saveTokens = vi.fn()
   let widgetHash: string | null = null
   let widgetCreatedAt: number | null = null
+  let externalTokens: ExternalApiTokenRecord[] = []
   const env = { VAPID_PUBLIC_KEY: '', VAPID_PRIVATE_KEY: '', VAPID_SUBJECT: '', PUSH_DEVICES: {} as Env['PUSH_DEVICES'], APP_ORIGIN: 'https://app.test', GOOGLE_CLIENT_ID: 'client', GOOGLE_CLIENT_SECRET: 'secret', GOOGLE_TOKEN_ENCRYPTION_KEY: randomToken(), GOOGLE_ALLOWED_EMAILS: 'alice@example.com',
     ACCOUNT_SESSIONS: namespace((id: string) => ({
       read: async () => records.get(id) ?? null,
@@ -27,16 +43,29 @@ async function setup() {
     })),
     ACCOUNT_DATA: namespace(() => ({
       getDocument,
+      getDocumentWithMeta,
       saveTokens,
       calendarStatus: async () => null,
       replaceDocument: async () => null,
       widgetTokenStatus: async () => ({ active: widgetHash !== null, createdAt: widgetCreatedAt }),
       setWidgetTokenHash: async (hash: string, createdAt: number) => { const prev = widgetHash; widgetHash = hash; widgetCreatedAt = createdAt; return prev },
       clearWidgetTokenHash: async () => { const prev = widgetHash; widgetHash = null; widgetCreatedAt = null; return prev },
+      listExternalTokens: async () => externalTokens.map(({ id, name, scopes, createdAt }) => ({ id, name, scopes, createdAt })),
+      addExternalToken: async (record: ExternalApiTokenRecord) => {
+        if (externalTokens.length >= 10) return { ok: false as const, error: '上限です' }
+        externalTokens = [record, ...externalTokens]
+        return { ok: true as const }
+      },
+      revokeExternalToken: async (id: string) => {
+        const target = externalTokens.find((item) => item.id === id)
+        if (!target) return null
+        externalTokens = externalTokens.filter((item) => item.id !== id)
+        return target.hash
+      },
     })),
   } satisfies Env
   const request = (path: string, method = 'GET', body?: unknown, extra: Record<string,string> = {}) => new Request(`https://app.test${path}`, { method, headers: { Cookie: `dandori_session=${token}`, Origin: 'https://app.test', 'X-Dandori-Account': 'alice', ...(body === undefined ? {} : { 'Content-Type': 'application/json' }), ...extra }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) })
-  return { env, request, records, token, getDocument, saveTokens }
+  return { env, request, records, token, getDocument, getDocumentWithMeta, saveTokens }
 }
 it('disables unconfigured authentication without leaking configured secret values', async () => {
   const response = await handleAccountRequest(new Request('https://app.test/api/auth/config'), {} as Env)
@@ -161,6 +190,95 @@ it('issues, rotates, authenticates, and revokes read-only Scriptable widget toke
   expect(revoked!.status).toBe(200)
   const afterRevoke = await handleAccountRequest(
     new Request('https://app.test/api/widget/calendar', { headers: { Authorization: `Bearer ${second.token}` } }),
+    env,
+  )
+  expect(afterRevoke!.status).toBe(401)
+})
+
+it('issues, lists without hashes, authenticates cross-origin, and revokes external API tokens', async () => {
+  const { env, request, records } = await setup()
+
+  // CORS プリフライトは Cookie なしで応答する。
+  const preflight = await handleAccountRequest(
+    new Request('https://app.test/api/external/overview', {
+      method: 'OPTIONS',
+      headers: { Origin: 'https://muse.example' },
+    }),
+    env,
+  )
+  expect(preflight!.status).toBe(204)
+  expect(preflight!.headers.get('Access-Control-Allow-Origin')).toBe('*')
+  expect(preflight!.headers.get('Access-Control-Allow-Headers')).toContain('Authorization')
+
+  // トークンなし・不正トークン・クエリ渡しを拒否する。
+  expect((await handleAccountRequest(new Request('https://app.test/api/external/overview'), env))!.status).toBe(401)
+  expect((await handleAccountRequest(new Request('https://app.test/api/external/overview?token=abc'), env))!.status).toBe(400)
+
+  // 第1段階では write スコープの発行を拒否する。
+  const writeAttempt = await handleAccountRequest(
+    request('/api/account/external-tokens', 'POST', { name: 'Write test', scopes: ['read', 'write'] }),
+    env,
+  )
+  expect(writeAttempt!.status).toBe(400)
+
+  // 読み取り専用トークンを発行する。
+  const issued = await handleAccountRequest(
+    request('/api/account/external-tokens', 'POST', { name: 'Muse 朝の司令塔' }),
+    env,
+  )
+  expect(issued!.status).toBe(200)
+  const created = await issued!.json() as { id: string; name: string; scopes: string[]; createdAt: number; token: string }
+  expect(created.name).toBe('Muse 朝の司令塔')
+  expect(created.scopes).toEqual(['read'])
+  expect(created.token).toMatch(/^dandori_pat_[\w-]{43}$/)
+
+  // 一覧にはハッシュも生トークンも含めない。
+  const listed = await handleAccountRequest(request('/api/account/external-tokens'), env)
+  expect(listed!.status).toBe(200)
+  const listBody = await listed!.json() as { tokens: Array<Record<string, unknown>> }
+  expect(listBody.tokens).toHaveLength(1)
+  expect(listBody.tokens[0]).not.toHaveProperty('hash')
+  expect(listBody.tokens[0]).not.toHaveProperty('token')
+
+  // 別オリジン・Cookie なしで読み取りできる。
+  const overview = await handleAccountRequest(
+    new Request('https://app.test/api/external/overview?date=2026-12-28', {
+      headers: {
+        Origin: 'https://muse.example',
+        Authorization: `Bearer ${created.token}`,
+      },
+    }),
+    env,
+  )
+  expect(overview!.status).toBe(200)
+  expect(overview!.headers.get('Access-Control-Allow-Origin')).toBe('*')
+  expect(env.ACCOUNT_DATA.getByName).toHaveBeenCalledWith('alice')
+  const payload = await overview!.json() as { revision: number; updatedAt: number; fetchedAt: number; scheduled: Array<{ id: string }> }
+  expect(payload.revision).toBe(3)
+  expect(payload.updatedAt).toBe(2000)
+  expect(typeof payload.fetchedAt).toBe('number')
+  expect(payload.scheduled.map((item) => item.id)).toEqual(['task-today'])
+
+  // 読み取り権限を持たないトークンは 403 になる。
+  const hash = await digest(created.token)
+  const stored = records.get(`ext:${hash}`)
+  if (stored?.kind === 'external_api') {
+    records.set(`ext:${hash}`, { ...stored, scopes: ['write'] })
+  }
+  const forbidden = await handleAccountRequest(
+    new Request('https://app.test/api/external/overview', { headers: { Authorization: `Bearer ${created.token}` } }),
+    env,
+  )
+  expect(forbidden!.status).toBe(403)
+  if (stored?.kind === 'external_api') {
+    records.set(`ext:${hash}`, stored)
+  }
+
+  // 失効すると即座に 401 になる。
+  const revoked = await handleAccountRequest(request(`/api/account/external-tokens/${created.id}`, 'DELETE'), env)
+  expect(revoked!.status).toBe(200)
+  const afterRevoke = await handleAccountRequest(
+    new Request('https://app.test/api/external/overview', { headers: { Authorization: `Bearer ${created.token}` } }),
     env,
   )
   expect(afterRevoke!.status).toBe(401)
