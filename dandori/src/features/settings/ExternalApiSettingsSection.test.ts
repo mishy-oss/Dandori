@@ -65,12 +65,14 @@ describe('ExternalApiSettingsSection', () => {
 
     const nameInput = view.get<HTMLInputElement>('#external-token-name')
     await view.input(nameInput, 'Muse 朝のボード')
+    await view.click(view.button('読み取り・操作'))
     await view.submit()
 
     const tokenInput = view.get<HTMLInputElement>('input[aria-label="発行した外部連携トークン"]')
     expect(tokenInput.value).toBe(`dandori_pat_${'B'.repeat(43)}`)
     expect(view.container.textContent).toContain('Muse 朝のボード')
-    expect(view.container.textContent).toContain('読み取り専用')
+    expect(view.container.textContent).toContain('読み取り・操作')
+    expect(view.container.textContent).toContain('/api/external/tasks/{id}')
 
     await view.click(view.get<HTMLButtonElement>('button[aria-label="Muse 朝のボード を失効"]'))
     expect(view.container.querySelector('input[aria-label="発行した外部連携トークン"]')).toBeNull()

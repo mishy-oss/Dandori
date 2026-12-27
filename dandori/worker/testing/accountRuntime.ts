@@ -33,6 +33,35 @@ export default {
     const initial = await alice.getDocument()
     const copy = structuredClone(initial.data)
     copy.settings[0].defaultDuration = 45
+    copy.issues.push({
+      id: 'ext-task-1',
+      projectId: 'account-project',
+      number: 1,
+      type: 'task',
+      title: '外部操作テスト',
+      statusId: 'account-todo',
+      priority: 'medium',
+      parentId: null,
+      labels: [],
+      dueDate: null,
+      estimateMin: null,
+      sprintId: null,
+      planningMonth: '2026-12',
+      rank: 'a0',
+      date: null,
+      startMin: null,
+      durationMin: 30,
+      icon: '',
+      color: '#38bdf8',
+      reminderOffsetMin: null,
+      recurrenceId: null,
+      assigneeId: null,
+      completedAt: null,
+      createdAt: 1,
+      updatedAt: 1,
+      deletedAt: null,
+    })
+    copy.projects[0].nextNumber = 2
     const writes = await Promise.all([alice.replaceDocument(initial.revision, copy), alice.replaceDocument(initial.revision, copy)])
     const retained = await accounts.getByName(`alice-${suffix}`).getDocument()
     const separate = await bob.getDocument()
@@ -65,7 +94,17 @@ export default {
     const externalPayload = issuedExternal?.status === 200 ? await issuedExternal.json() as { id: string; token: string } : null
     const externalRead = externalPayload ? await handleAccountRequest(new Request(`${origin}/api/external/overview?date=2026-12-28`, { headers: { Origin: 'https://muse.example', Authorization: `Bearer ${externalPayload.token}` } }), env) : null
     const externalData = externalRead?.status === 200 ? await externalRead.json() as { revision: number; updatedAt: number | null; fetchedAt: number } : null
+    const readOnlyPatch = externalPayload ? await handleAccountRequest(new Request(`${origin}/api/external/tasks/ext-task-1`, { method: 'PATCH', headers: { Authorization: `Bearer ${externalPayload.token}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ revision: 1, done: true }) }), env) : null
+    const issuedExternalRw = await handleAccountRequest(new Request(`${origin}/api/account/external-tokens`, { method: 'POST', headers: { Cookie: `dandori_session=${token}`, Origin: origin, 'X-Dandori-Account': user.id, 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'Muse RW', scopes: ['read', 'write'] }) }), env)
+    const externalRwPayload = issuedExternalRw?.status === 200 ? await issuedExternalRw.json() as { id: string; token: string } : null
+    const concurrentPatches = externalRwPayload ? await Promise.all([
+      handleAccountRequest(new Request(`${origin}/api/external/tasks/ext-task-1`, { method: 'PATCH', headers: { Origin: 'https://muse.example', Authorization: `Bearer ${externalRwPayload.token}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ revision: 1, schedule: { date: '2026-12-28', startTime: '09:00', endTime: '10:00' } }) }), env),
+      handleAccountRequest(new Request(`${origin}/api/external/tasks/ext-task-1`, { method: 'PATCH', headers: { Origin: 'https://muse.example', Authorization: `Bearer ${externalRwPayload.token}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ revision: 1, done: true }) }), env),
+    ]) : []
+    const patchStatuses = concurrentPatches.map((res) => res?.status).sort()
+    const externalAfterPatch = await accounts.getByName(`alice-${suffix}`).getDocument()
     const externalRevoke = externalPayload ? await handleAccountRequest(new Request(`${origin}/api/account/external-tokens/${externalPayload.id}`, { method: 'DELETE', headers: { Cookie: `dandori_session=${token}`, Origin: origin, 'X-Dandori-Account': user.id } }), env) : null
+    const externalRwRevoke = externalRwPayload ? await handleAccountRequest(new Request(`${origin}/api/account/external-tokens/${externalRwPayload.id}`, { method: 'DELETE', headers: { Cookie: `dandori_session=${token}`, Origin: origin, 'X-Dandori-Account': user.id } }), env) : null
     const externalAfterRevoke = externalPayload ? await handleAccountRequest(new Request(`${origin}/api/external/overview?date=2026-12-28`, { headers: { Authorization: `Bearer ${externalPayload.token}` } }), env) : null
     return Response.json({
       casOneWinner: writes.filter(Boolean).length === 1,
@@ -78,6 +117,7 @@ export default {
       crossAccountBlocked: crossAccount?.status === 403,
       widgetTokenLifecycle: issuedWidget?.status === 200 && widgetRead?.status === 200 && widgetRevoke?.status === 200 && widgetAfterRevoke?.status === 401,
       externalTokenLifecycle: issuedExternal?.status === 200 && externalRead?.status === 200 && externalRead?.headers.get('Access-Control-Allow-Origin') === '*' && externalData?.revision === 1 && typeof externalData.updatedAt === 'number' && typeof externalData.fetchedAt === 'number' && externalRevoke?.status === 200 && externalAfterRevoke?.status === 401,
+      externalWriteConflictAndScope: readOnlyPatch?.status === 403 && issuedExternalRw?.status === 200 && patchStatuses[0] === 200 && patchStatuses[1] === 409 && externalAfterPatch.revision === 2 && externalRwRevoke?.status === 200,
     })
   },
 }

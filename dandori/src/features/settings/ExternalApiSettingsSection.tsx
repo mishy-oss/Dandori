@@ -3,6 +3,7 @@ import { FIELD_CLASS } from '../../app/fields'
 import { accountApi, useAccountStore } from '../account/accountStore'
 
 type ExternalApiScope = 'read' | 'write'
+type ScopePreset = 'read' | 'read_write'
 
 interface ExternalTokenSummary {
   id: string
@@ -15,6 +16,11 @@ interface IssuedExternalToken extends ExternalTokenSummary {
   token: string
 }
 
+const SCOPE_OPTIONS: { value: ScopePreset; label: string; scopes: ExternalApiScope[] }[] = [
+  { value: 'read', label: '読み取り専用', scopes: ['read'] },
+  { value: 'read_write', label: '読み取り・操作', scopes: ['read', 'write'] },
+]
+
 function formatScopes(scopes: ExternalApiScope[]): string {
   return scopes.includes('write') ? '読み取り・操作' : '読み取り専用'
 }
@@ -25,6 +31,7 @@ export function ExternalApiSettingsSection() {
   const [tokens, setTokens] = useState<ExternalTokenSummary[]>([])
   const [loadedAuth, setLoadedAuth] = useState(false)
   const [name, setName] = useState('')
+  const [scopePreset, setScopePreset] = useState<ScopePreset>('read')
   const [busy, setBusy] = useState(false)
   const [revokingId, setRevokingId] = useState<string | null>(null)
   const [issued, setIssued] = useState<IssuedExternalToken | null>(null)
@@ -58,6 +65,7 @@ export function ExternalApiSettingsSection() {
   const loading = authenticated && !loadedAuth
   const origin = typeof location !== 'undefined' ? location.origin : ''
   const overviewUrl = `${origin}/api/external/overview`
+  const taskPatchUrl = `${origin}/api/external/tasks/{id}`
 
   async function issueToken(event: FormEvent) {
     event.preventDefault()
@@ -71,9 +79,10 @@ export function ExternalApiSettingsSection() {
     setMessage(null)
     setCopied(false)
     try {
+      const selectedScopes = SCOPE_OPTIONS.find((option) => option.value === scopePreset)?.scopes ?? ['read']
       const result = await accountApi<IssuedExternalToken>('/api/account/external-tokens', {
         method: 'POST',
-        body: JSON.stringify({ name: trimmed, scopes: ['read'] }),
+        body: JSON.stringify({ name: trimmed, scopes: selectedScopes }),
       })
       setIssued(result)
       setTokens((prev) => [{ id: result.id, name: result.name, scopes: result.scopes, createdAt: result.createdAt }, ...prev])
@@ -118,15 +127,15 @@ export function ExternalApiSettingsSection() {
   return (
     <section aria-labelledby="external-api-settings-heading" className="rounded-xl border border-border bg-surface p-4">
       <h2 id="external-api-settings-heading" className="mb-3 text-sm font-semibold text-muted">
-        外部連携 API（読み取り専用）
+        外部連携 API
       </h2>
       <p className="mb-3 text-sm text-muted">
-        Muse などの外部ツールから、あなたの予定・未配置タスク・持ち越し候補を JSON 形式で安全に読み取るための個人用トークンを発行・失効できます。
+        Muse などの外部ツールから、あなたの予定・未配置タスク・持ち越し候補を JSON 形式で安全に読み取り・操作するための個人用トークンを発行・失効できます。
       </p>
 
       {enabled === false || !authenticated ? (
         <p className="rounded-lg bg-surface-2 p-3 text-xs text-muted">
-          外部連携 API はクラウド同期済みの予定を読み込みます。先に上の「Googleアカウントと同期」からログインしてください。
+          外部連携 API はクラウド同期済みの予定を利用します。先に上の「Googleアカウントと同期」からログインしてください。
         </p>
       ) : (
         <div className="flex flex-col gap-3">
@@ -153,8 +162,29 @@ export function ExternalApiSettingsSection() {
                 {busy ? '発行中…' : 'トークンを発行'}
               </button>
             </div>
+            <div role="radiogroup" aria-label="外部連携トークンの権限範囲" className="grid grid-cols-2 gap-2">
+              {SCOPE_OPTIONS.map((option) => (
+                <button
+                  key={option.value}
+                  type="button"
+                  role="radio"
+                  aria-checked={scopePreset === option.value}
+                  disabled={busy}
+                  onClick={() => setScopePreset(option.value)}
+                  className={`min-h-11 rounded-lg border text-sm font-medium ${
+                    scopePreset === option.value
+                      ? 'border-accent bg-accent text-accent-text'
+                      : 'border-border bg-surface-2'
+                  }`}
+                >
+                  {option.label}
+                </button>
+              ))}
+            </div>
             <p className="text-xs text-muted">
-              権限：読み取り専用（read）。サーバーには変換後のハッシュのみ保存します。
+              {scopePreset === 'read_write'
+                ? '読み取りに加え、タスクの完了・配置・日時変更・未配置への差し戻しを許可します（削除や繰り返しルールの編集はできません）。'
+                : '予定・未配置タスク・持ち越し候補の読み取りのみ許可します。サーバーには変換後のハッシュのみ保存します。'}
             </p>
           </form>
 
@@ -162,7 +192,7 @@ export function ExternalApiSettingsSection() {
             <div className="flex flex-col gap-2 rounded-xl border border-border bg-surface-2 p-3">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-xs font-semibold text-text">
-                  発行したトークン（{effectiveIssued.name}）
+                  発行したトークン（{effectiveIssued.name}・{formatScopes(effectiveIssued.scopes)}）
                 </span>
                 <button
                   type="button"
@@ -186,6 +216,11 @@ export function ExternalApiSettingsSection() {
               <p className="break-all font-mono text-xs text-muted">
                 GET {overviewUrl}
               </p>
+              {effectiveIssued.scopes.includes('write') && (
+                <p className="break-all font-mono text-xs text-muted">
+                  PATCH {taskPatchUrl}
+                </p>
+              )}
             </div>
           )}
 

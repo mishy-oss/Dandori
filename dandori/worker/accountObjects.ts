@@ -3,11 +3,14 @@ import { initialSyncData, isSyncData, MAX_SYNC_BYTES, normalizeSyncData, type Sy
 import { GoogleApiError, synchronizeCalendar, type CalendarState } from './calendarSync'
 import { seal, unseal } from './accountSecurity'
 import {
+  applyExternalTaskPatch,
   latestSyncUpdatedAt,
   MAX_EXTERNAL_TOKENS,
   type ExternalApiScope,
   type ExternalApiTokenRecord,
   type ExternalApiTokenSummary,
+  type ExternalTaskMutationResult,
+  type ExternalTaskPatch,
 } from './externalApi'
 
 export interface AccountIdentity { id: string; email: string; name: string }
@@ -228,6 +231,10 @@ export class AccountData extends DurableObject<Env> {
       return { ok: true }
     })
   }
+  async getExternalTokenHash(id: string): Promise<string | null> {
+    const tokens = this.read<ExternalApiTokenRecord[]>('external_api_tokens') ?? []
+    return tokens.find((token) => token.id === id)?.hash ?? null
+  }
   async revokeExternalToken(id: string): Promise<string | null> {
     return this.serialize(() => {
       const tokens = this.read<ExternalApiTokenRecord[]>('external_api_tokens') ?? []
@@ -235,6 +242,35 @@ export class AccountData extends DurableObject<Env> {
       if (!target) return null
       this.write('external_api_tokens', tokens.filter((token) => token.id !== id))
       return target.hash
+    })
+  }
+  async patchExternalTask(revision: number, taskId: string, patch: ExternalTaskPatch): Promise<ExternalTaskMutationResult> {
+    return this.serialize(() => {
+      const current = this.read<SyncDocument>('document')!
+      if (current.revision !== revision) {
+        return {
+          ok: false,
+          status: 409,
+          error: '別の端末で先に更新されています。最新データを再取得してからやり直してください',
+          code: 'REVISION_CONFLICT',
+          currentRevision: current.revision,
+        }
+      }
+      const now = Date.now()
+      const applied = applyExternalTaskPatch(current.data, taskId, patch, now)
+      if (!applied.ok) return applied
+      const nextRevision = revision + 1
+      this.ctx.storage.transactionSync(() => {
+        this.write('document', { revision: nextRevision, data: applied.data })
+        this.write('document_updated_at', now)
+      })
+      return {
+        ok: true,
+        revision: nextRevision,
+        updatedAt: now,
+        updatedAtIso: new Date(now).toISOString(),
+        task: applied.task,
+      }
     })
   }
 }

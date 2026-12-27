@@ -5,8 +5,12 @@ import type { AccountIdentity, GoogleTokens, AccountData, AccountSession } from 
 import { buildWidgetCalendar, jstTodayStr } from './widgetCalendar'
 import {
   buildExternalOverview,
+  EXTERNAL_MAX_DATE,
+  EXTERNAL_MIN_DATE,
   EXTERNAL_TOKEN_PREFIX,
   isExternalApiToken,
+  isValidExternalDate,
+  parseExternalTaskPatchBody,
   type ExternalApiScope,
   type UnplacedScope,
 } from './externalApi'
@@ -35,7 +39,7 @@ function externalPreflight() {
     status: 204,
     headers: {
       'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Methods': 'GET, OPTIONS',
+      'Access-Control-Allow-Methods': 'GET, PATCH, OPTIONS',
       'Access-Control-Allow-Headers': 'Authorization, Content-Type',
       'Access-Control-Max-Age': '86400',
       'Cache-Control': 'no-store',
@@ -73,7 +77,7 @@ export async function handleAccountRequest(request: Request, env: Env): Promise<
   const origin = env.APP_ORIGIN!
   if (url.origin !== origin || (!origin.startsWith('https://') && !/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin))) return respond({ error: '許可されていない接続先です' }, 403)
   if (isExternal) {
-    if (request.method !== 'GET') return externalJson({ error: 'Method not allowed' }, 405)
+    if (request.method !== 'GET' && request.method !== 'PATCH') return externalJson({ error: 'Method not allowed' }, 405)
     if (FORBIDDEN_TOKEN_QUERY_KEYS.some((key) => url.searchParams.has(key))) {
       return externalJson({ error: 'トークンはURLに含めず、Authorizationヘッダーで指定してください' }, 400)
     }
@@ -87,13 +91,13 @@ export async function handleAccountRequest(request: Request, env: Env): Promise<
       if (record?.kind !== 'external_api') {
         return externalJson({ error: '外部連携トークンが無効、または失効済みです' }, 401)
       }
-      if (!record.scopes.includes('read')) {
-        return externalJson({ error: 'このトークンには読み取り権限がありません' }, 403)
-      }
-      if (url.pathname === '/api/external/overview') {
+      if (url.pathname === '/api/external/overview' && request.method === 'GET') {
+        if (!record.scopes.includes('read')) {
+          return externalJson({ error: 'このトークンには読み取り権限がありません' }, 403)
+        }
         const dateParam = url.searchParams.get('date')
-        if (dateParam !== null && !isValidDateStr(dateParam)) {
-          return externalJson({ error: '日付は YYYY-MM-DD 形式で指定してください' }, 400)
+        if (dateParam !== null && !isValidExternalDate(dateParam)) {
+          return externalJson({ error: `日付は ${EXTERNAL_MIN_DATE}〜${EXTERNAL_MAX_DATE} の実在する日付（YYYY-MM-DD）で指定してください` }, 400)
         }
         const scopeParam = url.searchParams.get('unplacedScope')
         if (scopeParam !== null && scopeParam !== 'month' && scopeParam !== 'all') {
@@ -106,6 +110,39 @@ export async function handleAccountRequest(request: Request, env: Env): Promise<
           unplacedScope: (scopeParam as UnplacedScope | null) ?? 'month',
           updatedAt: doc.updatedAt,
         }))
+      }
+      if (url.pathname.startsWith('/api/external/tasks/') && request.method === 'PATCH') {
+        if (!record.scopes.includes('write')) {
+          return externalJson({ error: 'このトークンには更新権限（write）がありません' }, 403)
+        }
+        const rawTaskId = url.pathname.slice('/api/external/tasks/'.length)
+        let taskId = ''
+        try {
+          taskId = decodeURIComponent(rawTaskId)
+        } catch {
+          return externalJson({ error: 'タスクIDの形式が正しくありません' }, 400)
+        }
+        if (!taskId || taskId.includes('/') || !/^[a-zA-Z0-9:_-]{1,160}$/.test(taskId)) {
+          return externalJson({ error: 'タスクIDの形式が正しくありません' }, 400)
+        }
+        const body = await readLimitedJson<unknown>(request, 16_384, 'リクエストサイズの上限を超えています')
+        const parsed = parseExternalTaskPatchBody(body)
+        if (!parsed.ok) return externalJson({ error: parsed.error }, 400)
+        const result = await accountFor(env, record.userId).patchExternalTask(parsed.revision, taskId, parsed.patch)
+        if (!result.ok) {
+          return externalJson({
+            error: result.error,
+            ...(result.code ? { code: result.code } : {}),
+            ...(result.currentRevision !== undefined ? { currentRevision: result.currentRevision } : {}),
+          }, result.status)
+        }
+        return externalJson({
+          version: 1,
+          revision: result.revision,
+          updatedAt: result.updatedAt,
+          updatedAtIso: result.updatedAtIso,
+          task: result.task,
+        })
       }
       return externalJson({ error: 'Not found' }, 404)
     } catch (error) {
@@ -242,35 +279,36 @@ export async function handleAccountRequest(request: Request, env: Env): Promise<
       }
       const scopes = parseExternalScopes(body.scopes)
       if (!scopes) return json({ error: '権限範囲の指定が正しくありません' }, 400)
-      // 第1段階は読み取り専用のみ発行を許可し、将来の書き込み権限追加に備えて配列形式で保持する。
-      if (scopes.includes('write')) {
-        return json({ error: '現在は読み取り専用（read）トークンのみ発行できます' }, 400)
-      }
+      const normalizedScopes: ExternalApiScope[] = scopes.includes('write') && !scopes.includes('read')
+        ? ['read', 'write']
+        : scopes
       const tokenId = crypto.randomUUID()
       const rawToken = `${EXTERNAL_TOKEN_PREFIX}${randomToken()}`
       const hash = await digest(rawToken)
       const createdAt = Date.now()
-      const added = await account.addExternalToken({ id: tokenId, name, hash, scopes, createdAt })
+      const added = await account.addExternalToken({ id: tokenId, name, hash, scopes: normalizedScopes, createdAt })
       if (!added.ok) return json({ error: added.error }, 400)
       try {
         await sessionFor(env, `ext:${hash}`).save({
           kind: 'external_api',
           tokenId,
           userId: user.id,
-          scopes,
+          scopes: normalizedScopes,
           createdAt,
         })
       } catch (cause) {
         await account.revokeExternalToken(tokenId)
         throw cause
       }
-      return json({ id: tokenId, name, scopes, createdAt, token: rawToken })
+      return json({ id: tokenId, name, scopes: normalizedScopes, createdAt, token: rawToken })
     }
     const revokeMatch = url.pathname.match(/^\/api\/account\/external-tokens\/([a-zA-Z0-9_-]{1,80})$/)
     if (revokeMatch && request.method === 'DELETE') {
-      const hash = await account.revokeExternalToken(revokeMatch[1])
+      // 認証レコード削除の途中失敗で「一覧にないのに有効なトークン」が残らないよう、先に認証側を無効化する。
+      const hash = await account.getExternalTokenHash(revokeMatch[1])
       if (!hash) return json({ error: '対象のトークンが見つかりません' }, 404)
       await sessionFor(env, `ext:${hash}`).clear()
+      await account.revokeExternalToken(revokeMatch[1])
       return json({ revoked: true, id: revokeMatch[1] })
     }
     return json({ error: 'Not found' }, 404)

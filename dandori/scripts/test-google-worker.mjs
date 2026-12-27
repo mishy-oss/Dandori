@@ -15,7 +15,7 @@ try {
   const response = await mf.dispatchFetch('http://localhost/__runtime-test')
   assert.equal(response.status, 200)
   const result = await response.json()
-  assert.equal(Object.keys(result).length, 10)
+  assert.equal(Object.keys(result).length, 11)
   for (const [name, passed] of Object.entries(result)) assert.equal(passed, true, name)
-  console.log('Google account Worker runtime: 10 checks passed')
+  console.log('Google account Worker runtime: 11 checks passed')
 } finally { await mf.dispose() }

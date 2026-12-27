@@ -4,7 +4,7 @@ import { digest, randomToken } from './accountSecurity'
 import { initialSyncData } from '../src/features/account/syncModel'
 import { fixtureIssue } from '../src/features/account/syncFixtures'
 import type { AuthRecord } from './accountObjects'
-import type { ExternalApiTokenRecord } from './externalApi'
+import { applyExternalTaskPatch, type ExternalApiTokenRecord, type ExternalTaskPatch } from './externalApi'
 
 afterEach(() => vi.unstubAllGlobals())
 function namespace(byName: (id: string) => object): DurableObjectNamespace {
@@ -14,30 +14,52 @@ async function setup() {
   const records = new Map<string, AuthRecord>()
   const token = randomToken()
   records.set(await digest(token), { kind: 'session', user: { id: 'alice', name: 'Alice', email: 'alice@example.com' }, expiresAt: Date.now() + 60_000 })
-  const getDocument = vi.fn(async () => ({ revision: 0, data: initialSyncData(1) }))
-  const getDocumentWithMeta = vi.fn(async () => {
+  let docRevision = 3
+  let docUpdatedAt = 2000
+  let docData = (() => {
     const data = initialSyncData(1)
-    data.issues.push(fixtureIssue({
-      id: 'task-today',
-      number: 1,
-      title: '朝の準備',
-      date: '2026-12-28',
-      startMin: 8 * 60,
-      durationMin: 30,
-      updatedAt: 2000,
-    }))
-    return { revision: 3, data, updatedAt: 2000 }
-  })
+    data.issues.push(
+      fixtureIssue({
+        id: 'task-today',
+        number: 1,
+        title: '朝の準備',
+        date: '2026-12-28',
+        startMin: 8 * 60,
+        durationMin: 30,
+        updatedAt: 2000,
+      }),
+      fixtureIssue({
+        id: 'task-unplaced',
+        number: 2,
+        title: '未配置タスク',
+        planningMonth: '2026-12',
+        date: null,
+        startMin: null,
+        durationMin: 30,
+        updatedAt: 2000,
+      }),
+    )
+    return data
+  })()
+  const getDocument = vi.fn(async () => ({ revision: 0, data: initialSyncData(1) }))
+  const getDocumentWithMeta = vi.fn(async () => ({ revision: docRevision, data: structuredClone(docData), updatedAt: docUpdatedAt }))
   const saveTokens = vi.fn()
   let widgetHash: string | null = null
   let widgetCreatedAt: number | null = null
   let externalTokens: ExternalApiTokenRecord[] = []
+  let failClearOnce = false
   const env = { VAPID_PUBLIC_KEY: '', VAPID_PRIVATE_KEY: '', VAPID_SUBJECT: '', PUSH_DEVICES: {} as Env['PUSH_DEVICES'], APP_ORIGIN: 'https://app.test', GOOGLE_CLIENT_ID: 'client', GOOGLE_CLIENT_SECRET: 'secret', GOOGLE_TOKEN_ENCRYPTION_KEY: randomToken(), GOOGLE_ALLOWED_EMAILS: 'alice@example.com',
     ACCOUNT_SESSIONS: namespace((id: string) => ({
       read: async () => records.get(id) ?? null,
       save: async (record: AuthRecord) => { records.set(id,record) },
       take: async () => { const record = records.get(id) ?? null; records.delete(id); return record },
-      clear: async () => { records.delete(id) },
+      clear: async () => {
+        if (failClearOnce) {
+          failClearOnce = false
+          throw new Error('transient clear error')
+        }
+        records.delete(id)
+      },
       completePair: async (user: { id: string; email: string; name: string }) => { const old = records.get(id); if (old?.kind === 'pairing') records.set(id, { ...old, user }) },
       claimPair: async () => { const old = records.get(id); if (old?.kind !== 'pairing' || !old.user) return null; records.delete(id); return old.user },
     })),
@@ -51,6 +73,7 @@ async function setup() {
       setWidgetTokenHash: async (hash: string, createdAt: number) => { const prev = widgetHash; widgetHash = hash; widgetCreatedAt = createdAt; return prev },
       clearWidgetTokenHash: async () => { const prev = widgetHash; widgetHash = null; widgetCreatedAt = null; return prev },
       listExternalTokens: async () => externalTokens.map(({ id, name, scopes, createdAt }) => ({ id, name, scopes, createdAt })),
+      getExternalTokenHash: async (id: string) => externalTokens.find((item) => item.id === id)?.hash ?? null,
       addExternalToken: async (record: ExternalApiTokenRecord) => {
         if (externalTokens.length >= 10) return { ok: false as const, error: '上限です' }
         externalTokens = [record, ...externalTokens]
@@ -62,10 +85,34 @@ async function setup() {
         externalTokens = externalTokens.filter((item) => item.id !== id)
         return target.hash
       },
+      patchExternalTask: async (revision: number, taskId: string, patch: ExternalTaskPatch) => {
+        if (revision !== docRevision) {
+          return {
+            ok: false as const,
+            status: 409 as const,
+            error: '別の端末で先に更新されています。最新データを再取得してからやり直してください',
+            code: 'REVISION_CONFLICT' as const,
+            currentRevision: docRevision,
+          }
+        }
+        const now = 3000
+        const applied = applyExternalTaskPatch(docData, taskId, patch, now)
+        if (!applied.ok) return applied
+        docRevision += 1
+        docUpdatedAt = now
+        docData = applied.data
+        return {
+          ok: true as const,
+          revision: docRevision,
+          updatedAt: now,
+          updatedAtIso: new Date(now).toISOString(),
+          task: applied.task,
+        }
+      },
     })),
   } satisfies Env
   const request = (path: string, method = 'GET', body?: unknown, extra: Record<string,string> = {}) => new Request(`https://app.test${path}`, { method, headers: { Cookie: `dandori_session=${token}`, Origin: 'https://app.test', 'X-Dandori-Account': 'alice', ...(body === undefined ? {} : { 'Content-Type': 'application/json' }), ...extra }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) })
-  return { env, request, records, token, getDocument, getDocumentWithMeta, saveTokens }
+  return { env, request, records, token, getDocument, getDocumentWithMeta, saveTokens, failNextSessionClear: () => { failClearOnce = true } }
 }
 it('disables unconfigured authentication without leaking configured secret values', async () => {
   const response = await handleAccountRequest(new Request('https://app.test/api/auth/config'), {} as Env)
@@ -208,18 +255,19 @@ it('issues, lists without hashes, authenticates cross-origin, and revokes extern
   )
   expect(preflight!.status).toBe(204)
   expect(preflight!.headers.get('Access-Control-Allow-Origin')).toBe('*')
+  expect(preflight!.headers.get('Access-Control-Allow-Methods')).toContain('PATCH')
   expect(preflight!.headers.get('Access-Control-Allow-Headers')).toContain('Authorization')
 
   // トークンなし・不正トークン・クエリ渡しを拒否する。
   expect((await handleAccountRequest(new Request('https://app.test/api/external/overview'), env))!.status).toBe(401)
   expect((await handleAccountRequest(new Request('https://app.test/api/external/overview?token=abc'), env))!.status).toBe(400)
 
-  // 第1段階では write スコープの発行を拒否する。
-  const writeAttempt = await handleAccountRequest(
-    request('/api/account/external-tokens', 'POST', { name: 'Write test', scopes: ['read', 'write'] }),
+  // 不正なスコープ指定は 400 で拒否する。
+  const invalidScopeAttempt = await handleAccountRequest(
+    request('/api/account/external-tokens', 'POST', { name: 'Bad scope', scopes: ['admin'] }),
     env,
   )
-  expect(writeAttempt!.status).toBe(400)
+  expect(invalidScopeAttempt!.status).toBe(400)
 
   // 読み取り専用トークンを発行する。
   const issued = await handleAccountRequest(
@@ -282,4 +330,145 @@ it('issues, lists without hashes, authenticates cross-origin, and revokes extern
     env,
   )
   expect(afterRevoke!.status).toBe(401)
+})
+
+it('keeps external tokens listed for retry if session clear fails and rejects out-of-range dates', async () => {
+  const { env, request, failNextSessionClear } = await setup()
+  const issued = await handleAccountRequest(
+    request('/api/account/external-tokens', 'POST', { name: 'Muse' }),
+    env,
+  )
+  const created = await issued!.json() as { id: string; token: string }
+
+  // 存在しない日付や極端な過去・未来日は 400 で拒否する。
+  for (const invalidDate of ['2026-02-30', '1999-12-31', '9999-12-31']) {
+    const res = await handleAccountRequest(
+      new Request(`https://app.test/api/external/overview?date=${invalidDate}`, {
+        headers: { Authorization: `Bearer ${created.token}` },
+      }),
+      env,
+    )
+    expect(res!.status).toBe(400)
+  }
+
+  // 認証レコード削除が途中で失敗しても一覧に残り、再試行で確実に失効できる。
+  failNextSessionClear()
+  const failedRevoke = await handleAccountRequest(request(`/api/account/external-tokens/${created.id}`, 'DELETE'), env)
+  expect(failedRevoke!.status).toBe(502)
+
+  const stillListed = await handleAccountRequest(request('/api/account/external-tokens'), env)
+  expect((await stillListed!.json() as { tokens: Array<{ id: string }> }).tokens.map((t) => t.id)).toEqual([created.id])
+
+  const retriedRevoke = await handleAccountRequest(request(`/api/account/external-tokens/${created.id}`, 'DELETE'), env)
+  expect(retriedRevoke!.status).toBe(200)
+  const afterRetry = await handleAccountRequest(
+    new Request('https://app.test/api/external/overview', { headers: { Authorization: `Bearer ${created.token}` } }),
+    env,
+  )
+  expect(afterRetry!.status).toBe(401)
+})
+
+it('enforces write scope and revision conflict checks on PATCH /api/external/tasks/:id', async () => {
+  const { env, request } = await setup()
+  const readIssued = await handleAccountRequest(
+    request('/api/account/external-tokens', 'POST', { name: 'Read only', scopes: ['read'] }),
+    env,
+  )
+  const readToken = (await readIssued!.json() as { token: string }).token
+
+  // 読み取り専用トークンでの更新は 403 で拒否する。
+  const forbiddenWrite = await handleAccountRequest(
+    new Request('https://app.test/api/external/tasks/task-today', {
+      method: 'PATCH',
+      headers: {
+        Origin: 'https://muse.example',
+        Authorization: `Bearer ${readToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ revision: 3, done: true }),
+    }),
+    env,
+  )
+  expect(forbiddenWrite!.status).toBe(403)
+
+  // 読み取り・操作トークンを発行する。
+  const rwIssued = await handleAccountRequest(
+    request('/api/account/external-tokens', 'POST', { name: 'Muse full', scopes: ['read', 'write'] }),
+    env,
+  )
+  expect(rwIssued!.status).toBe(200)
+  const rwCreated = await rwIssued!.json() as { scopes: string[]; token: string }
+  expect(rwCreated.scopes).toEqual(['read', 'write'])
+
+  // 1. 未配置タスクの配置（revision 3 → 4）。
+  const placed = await handleAccountRequest(
+    new Request('https://app.test/api/external/tasks/task-unplaced', {
+      method: 'PATCH',
+      headers: {
+        Origin: 'https://muse.example',
+        Authorization: `Bearer ${rwCreated.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        revision: 3,
+        schedule: { date: '2026-12-28', startTime: '10:00', endTime: '11:00' },
+      }),
+    }),
+    env,
+  )
+  expect(placed!.status).toBe(200)
+  expect(placed!.headers.get('Access-Control-Allow-Origin')).toBe('*')
+  const placedBody = await placed!.json() as { revision: number; task: { date: string; startTime: string; endTime: string } }
+  expect(placedBody.revision).toBe(4)
+  expect(placedBody.task).toMatchObject({ date: '2026-12-28', startTime: '10:00', endTime: '11:00' })
+
+  // 2. 古い revision（3）のまま更新すると 409 Conflict で上書きせず失敗する。
+  const conflict = await handleAccountRequest(
+    new Request('https://app.test/api/external/tasks/task-today', {
+      method: 'PATCH',
+      headers: {
+        Authorization: `Bearer ${rwCreated.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ revision: 3, done: true }),
+    }),
+    env,
+  )
+  expect(conflict!.status).toBe(409)
+  const conflictBody = await conflict!.json() as { code: string; currentRevision: number }
+  expect(conflictBody).toMatchObject({ code: 'REVISION_CONFLICT', currentRevision: 4 })
+
+  // 3. 最新 revision（4）で完了にできる（revision 4 → 5）。
+  const completed = await handleAccountRequest(
+    new Request('https://app.test/api/external/tasks/task-today', {
+      method: 'PATCH',
+      headers: {
+        Authorization: `Bearer ${rwCreated.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ revision: 4, done: true }),
+    }),
+    env,
+  )
+  expect(completed!.status).toBe(200)
+  const completedBody = await completed!.json() as { revision: number; task: { done: boolean } }
+  expect(completedBody.revision).toBe(5)
+  expect(completedBody.task.done).toBe(true)
+
+  // 4. 未配置への差し戻し（revision 5 → 6）。
+  const unplaced = await handleAccountRequest(
+    new Request('https://app.test/api/external/tasks/task-unplaced', {
+      method: 'PATCH',
+      headers: {
+        Authorization: `Bearer ${rwCreated.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ revision: 5, schedule: null }),
+    }),
+    env,
+  )
+  expect(unplaced!.status).toBe(200)
+  const unplacedBody = await unplaced!.json() as { revision: number; task: { date: string | null; startMin: number | null } }
+  expect(unplacedBody.revision).toBe(6)
+  expect(unplacedBody.task).toMatchObject({ date: null, startMin: null })
 })
