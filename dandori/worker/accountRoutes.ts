@@ -3,6 +3,13 @@ import { isSyncData, MAX_SYNC_BYTES, type SyncData } from '../src/features/accou
 import { isValidDateStr } from '../src/lib/date'
 import type { AccountIdentity, GoogleTokens, AccountData, AccountSession } from './accountObjects'
 import { buildWidgetCalendar, jstTodayStr } from './widgetCalendar'
+import {
+  buildExternalOverview,
+  EXTERNAL_TOKEN_PREFIX,
+  isExternalApiToken,
+  type ExternalApiScope,
+  type UnplacedScope,
+} from './externalApi'
 
 const SESSION = 'dandori_session'
 const STATE = 'dandori_oauth'
@@ -11,6 +18,38 @@ const CALENDAR_SCOPES = ['https://www.googleapis.com/auth/calendar.events.owned'
 const accountFor = (env: Env, id: string) => env.ACCOUNT_DATA.getByName(id) as DurableObjectStub<AccountData>
 const sessionFor = (env: Env, id: string) => env.ACCOUNT_SESSIONS.getByName(id) as DurableObjectStub<AccountSession>
 function json(value: unknown, status = 200) { return Response.json(value, { status, headers: { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' } }) }
+// 外部連携APIはCookieに依存しないBearer認証のため、別オリジンから読み取れるようCORSを許可する。
+function externalJson(value: unknown, status = 200) {
+  return Response.json(value, {
+    status,
+    headers: {
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+      'Access-Control-Allow-Origin': '*',
+      Vary: 'Origin',
+    },
+  })
+}
+function externalPreflight() {
+  return new Response(null, {
+    status: 204,
+    headers: {
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Methods': 'GET, OPTIONS',
+      'Access-Control-Allow-Headers': 'Authorization, Content-Type',
+      'Access-Control-Max-Age': '86400',
+      'Cache-Control': 'no-store',
+    },
+  })
+}
+const FORBIDDEN_TOKEN_QUERY_KEYS = ['token', 'access_token', 'api_key', 'apikey', 'auth']
+function parseExternalScopes(raw: unknown): ExternalApiScope[] | null {
+  if (raw === undefined) return ['read']
+  if (!Array.isArray(raw) || raw.length === 0) return null
+  const unique = [...new Set(raw)]
+  if (!unique.every((item): item is ExternalApiScope => item === 'read' || item === 'write')) return null
+  return unique
+}
 function configured(env: Env): boolean { return !!(env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET && env.GOOGLE_TOKEN_ENCRYPTION_KEY && env.APP_ORIGIN && env.GOOGLE_ALLOWED_EMAILS) }
 function redirect(url: string, cookies: string[] = []) {
   const headers = new Headers({ Location: url, 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' })
@@ -25,11 +64,55 @@ async function session(request: Request, env: Env) {
 }
 export async function handleAccountRequest(request: Request, env: Env): Promise<Response | null> {
   const url = new URL(request.url)
-  if (!url.pathname.startsWith('/api/auth/') && !url.pathname.startsWith('/api/account/') && !url.pathname.startsWith('/api/widget/')) return null
+  const isExternal = url.pathname.startsWith('/api/external/')
+  if (!isExternal && !url.pathname.startsWith('/api/auth/') && !url.pathname.startsWith('/api/account/') && !url.pathname.startsWith('/api/widget/')) return null
   if (url.pathname === '/api/auth/config' && request.method === 'GET') return json({ enabled: configured(env) })
-  if (!configured(env)) return json({ error: 'Google連携のサーバー設定が未完了です' }, 503)
+  if (isExternal && request.method === 'OPTIONS') return externalPreflight()
+  const respond = isExternal ? externalJson : json
+  if (!configured(env)) return respond({ error: 'Google連携のサーバー設定が未完了です' }, 503)
   const origin = env.APP_ORIGIN!
-  if (url.origin !== origin || (!origin.startsWith('https://') && !/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin))) return json({ error: '許可されていない接続先です' }, 403)
+  if (url.origin !== origin || (!origin.startsWith('https://') && !/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin))) return respond({ error: '許可されていない接続先です' }, 403)
+  if (isExternal) {
+    if (request.method !== 'GET') return externalJson({ error: 'Method not allowed' }, 405)
+    if (FORBIDDEN_TOKEN_QUERY_KEYS.some((key) => url.searchParams.has(key))) {
+      return externalJson({ error: 'トークンはURLに含めず、Authorizationヘッダーで指定してください' }, 400)
+    }
+    try {
+      const auth = request.headers.get('Authorization')
+      const match = auth?.match(/^Bearer\s+(\S+)$/)
+      if (!match || !isExternalApiToken(match[1])) {
+        return externalJson({ error: '有効な外部連携トークンが必要です' }, 401)
+      }
+      const record = await sessionFor(env, `ext:${await digest(match[1])}`).read()
+      if (record?.kind !== 'external_api') {
+        return externalJson({ error: '外部連携トークンが無効、または失効済みです' }, 401)
+      }
+      if (!record.scopes.includes('read')) {
+        return externalJson({ error: 'このトークンには読み取り権限がありません' }, 403)
+      }
+      if (url.pathname === '/api/external/overview') {
+        const dateParam = url.searchParams.get('date')
+        if (dateParam !== null && !isValidDateStr(dateParam)) {
+          return externalJson({ error: '日付は YYYY-MM-DD 形式で指定してください' }, 400)
+        }
+        const scopeParam = url.searchParams.get('unplacedScope')
+        if (scopeParam !== null && scopeParam !== 'month' && scopeParam !== 'all') {
+          return externalJson({ error: 'unplacedScope は month または all を指定してください' }, 400)
+        }
+        const doc = await accountFor(env, record.userId).getDocumentWithMeta()
+        return externalJson(buildExternalOverview(doc.data, {
+          revision: doc.revision,
+          date: dateParam ?? jstTodayStr(),
+          unplacedScope: (scopeParam as UnplacedScope | null) ?? 'month',
+          updatedAt: doc.updatedAt,
+        }))
+      }
+      return externalJson({ error: 'Not found' }, 404)
+    } catch (error) {
+      if (error instanceof HttpError) return externalJson({ error: error.message }, error.status)
+      return externalJson({ error: '外部連携APIの処理に失敗しました' }, 502)
+    }
+  }
   if (!['GET','POST','PUT','DELETE'].includes(request.method)) return json({ error: 'Method not allowed' }, 405)
   if (request.method !== 'GET' && !trustedOrigin(request, origin)) return json({ error: '別サイトからの操作は受け付けません' }, 403)
   try {
@@ -147,6 +230,48 @@ export async function handleAccountRequest(request: Request, env: Env): Promise<
       const previousHash = await account.clearWidgetTokenHash()
       if (previousHash) await sessionFor(env, `widget:${previousHash}`).clear()
       return json({ revoked: true })
+    }
+    if (url.pathname === '/api/account/external-tokens' && request.method === 'GET') {
+      return json({ tokens: await account.listExternalTokens() })
+    }
+    if (url.pathname === '/api/account/external-tokens' && request.method === 'POST') {
+      const body = await readLimitedJson<{ name?: unknown; scopes?: unknown }>(request, 4096)
+      const name = typeof body.name === 'string' ? body.name.trim() : ''
+      if (!name || name.length > 60) {
+        return json({ error: 'トークン名は1〜60文字で入力してください' }, 400)
+      }
+      const scopes = parseExternalScopes(body.scopes)
+      if (!scopes) return json({ error: '権限範囲の指定が正しくありません' }, 400)
+      // 第1段階は読み取り専用のみ発行を許可し、将来の書き込み権限追加に備えて配列形式で保持する。
+      if (scopes.includes('write')) {
+        return json({ error: '現在は読み取り専用（read）トークンのみ発行できます' }, 400)
+      }
+      const tokenId = crypto.randomUUID()
+      const rawToken = `${EXTERNAL_TOKEN_PREFIX}${randomToken()}`
+      const hash = await digest(rawToken)
+      const createdAt = Date.now()
+      const added = await account.addExternalToken({ id: tokenId, name, hash, scopes, createdAt })
+      if (!added.ok) return json({ error: added.error }, 400)
+      try {
+        await sessionFor(env, `ext:${hash}`).save({
+          kind: 'external_api',
+          tokenId,
+          userId: user.id,
+          scopes,
+          createdAt,
+        })
+      } catch (cause) {
+        await account.revokeExternalToken(tokenId)
+        throw cause
+      }
+      return json({ id: tokenId, name, scopes, createdAt, token: rawToken })
+    }
+    const revokeMatch = url.pathname.match(/^\/api\/account\/external-tokens\/([a-zA-Z0-9_-]{1,80})$/)
+    if (revokeMatch && request.method === 'DELETE') {
+      const hash = await account.revokeExternalToken(revokeMatch[1])
+      if (!hash) return json({ error: '対象のトークンが見つかりません' }, 404)
+      await sessionFor(env, `ext:${hash}`).clear()
+      return json({ revoked: true, id: revokeMatch[1] })
     }
     return json({ error: 'Not found' }, 404)
   } catch (error) {

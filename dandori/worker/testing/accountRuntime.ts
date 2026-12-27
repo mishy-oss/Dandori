@@ -61,6 +61,12 @@ export default {
     const widgetRead = widgetPayload ? await handleAccountRequest(new Request(`${origin}/api/widget/calendar?date=2026-11-29&weekStartsOn=0`, { headers: { Authorization: `Bearer ${widgetPayload.token}` } }), env) : null
     const widgetRevoke = await handleAccountRequest(new Request(`${origin}/api/account/widget-token`, { method: 'DELETE', headers: { Cookie: `dandori_session=${token}`, Origin: origin, 'X-Dandori-Account': user.id } }), env)
     const widgetAfterRevoke = widgetPayload ? await handleAccountRequest(new Request(`${origin}/api/widget/calendar?date=2026-11-29`, { headers: { Authorization: `Bearer ${widgetPayload.token}` } }), env) : null
+    const issuedExternal = await handleAccountRequest(new Request(`${origin}/api/account/external-tokens`, { method: 'POST', headers: { Cookie: `dandori_session=${token}`, Origin: origin, 'X-Dandori-Account': user.id, 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'Muse' }) }), env)
+    const externalPayload = issuedExternal?.status === 200 ? await issuedExternal.json() as { id: string; token: string } : null
+    const externalRead = externalPayload ? await handleAccountRequest(new Request(`${origin}/api/external/overview?date=2026-12-28`, { headers: { Origin: 'https://muse.example', Authorization: `Bearer ${externalPayload.token}` } }), env) : null
+    const externalData = externalRead?.status === 200 ? await externalRead.json() as { revision: number; updatedAt: number | null; fetchedAt: number } : null
+    const externalRevoke = externalPayload ? await handleAccountRequest(new Request(`${origin}/api/account/external-tokens/${externalPayload.id}`, { method: 'DELETE', headers: { Cookie: `dandori_session=${token}`, Origin: origin, 'X-Dandori-Account': user.id } }), env) : null
+    const externalAfterRevoke = externalPayload ? await handleAccountRequest(new Request(`${origin}/api/external/overview?date=2026-12-28`, { headers: { Authorization: `Bearer ${externalPayload.token}` } }), env) : null
     return Response.json({
       casOneWinner: writes.filter(Boolean).length === 1,
       durableStateRetained: retained.revision === 1 && retained.data.settings[0].defaultDuration === 45 && calendarArchive,
@@ -71,6 +77,7 @@ export default {
       authenticatedRoute: authenticated?.status === 200,
       crossAccountBlocked: crossAccount?.status === 403,
       widgetTokenLifecycle: issuedWidget?.status === 200 && widgetRead?.status === 200 && widgetRevoke?.status === 200 && widgetAfterRevoke?.status === 401,
+      externalTokenLifecycle: issuedExternal?.status === 200 && externalRead?.status === 200 && externalRead?.headers.get('Access-Control-Allow-Origin') === '*' && externalData?.revision === 1 && typeof externalData.updatedAt === 'number' && typeof externalData.fetchedAt === 'number' && externalRevoke?.status === 200 && externalAfterRevoke?.status === 401,
     })
   },
 }
